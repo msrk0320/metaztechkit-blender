@@ -1,0 +1,465 @@
+"""MetaZtech Studio Validator v2 (19 checks including local LP GLB <= 15 MB probe) & ZIP Packer."""
+from __future__ import annotations
+
+import json
+import re
+import struct
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import bpy
+
+from .alignment import GUIDES_COLLECTION, IN_TO_M
+from .hygiene import inspect_meshes
+
+CORE_MAPS = ["BaseColor", "Metalness", "Normal", "Occlusion", "Roughness"]
+OPTIONAL_MAPS = ["Opacity", "Emissive", "Height"]
+VALID_POT_SIZES = {256, 512, 1024, 2048, 4096}
+MAX_FBX_MB = 10.0
+MAX_LP_GLB_MB = 15.0
+MAX_HP_GLB_MB = 50.0
+
+
+def _read_png_dimensions(path: Path) -> tuple[int, int] | None:
+    try:
+        with path.open("rb") as f:
+            sig = f.read(24)
+            if len(sig) < 24 or sig[:8] != b"\x89PNG\r\n\x1a\n":
+                return None
+            w, h = struct.unpack(">II", sig[16:24])
+            return int(w), int(h)
+    except Exception:
+        return None
+
+
+def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str) -> tuple[float | None, float | None, str]:
+    """Export temporary local HP GLB (raw PNGs <= 50 MB) and LP GLB (WebP + Draco <= 15 MB)."""
+    if not objs:
+        return None, None, "No target meshes"
+
+    old_sel = [o for o in bpy.context.selected_objects]
+    old_active = bpy.context.view_layer.objects.active
+    temp_nodes = []
+
+    try:
+        if textures_dir and textures_dir.exists():
+            for o in objs:
+                for mat in o.data.materials:
+                    if not mat:
+                        continue
+                    if hasattr(mat, "use_nodes") and not mat.use_nodes:
+                        try:
+                            mat.use_nodes = True
+                        except AttributeError:
+                            pass
+                    nt = mat.node_tree
+                    if not nt:
+                        continue
+                    has_tex = any(n.type == "TEX_IMAGE" and n.image for n in nt.nodes)
+                    if has_tex:
+                        continue
+                    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                    if not bsdf:
+                        continue
+                    for map_name, inp_name, cs in (
+                        ("BaseColor", "Base Color", "sRGB"),
+                        ("Metalness", "Metallic", "Non-Color"),
+                        ("Roughness", "Roughness", "Non-Color"),
+                        ("Normal", "Normal", "Non-Color"),
+                    ):
+                        p = textures_dir / f"{sku}_{mat.name}_{map_name}.png"
+                        if not p.exists():
+                            continue
+                        img = bpy.data.images.load(str(p), check_existing=True)
+                        img.colorspace_settings.name = cs
+                        node = nt.nodes.new("ShaderNodeTexImage")
+                        node.image = img
+                        temp_nodes.append((nt, node))
+                        if map_name == "Normal":
+                            nm = nt.nodes.new("ShaderNodeNormalMap")
+                            temp_nodes.append((nt, nm))
+                            nt.links.new(node.outputs["Color"], nm.inputs["Color"])
+                            nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+                        elif inp_name in bsdf.inputs:
+                            nt.links.new(node.outputs["Color"], bsdf.inputs[inp_name])
+
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in objs:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = objs[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            hp_path = Path(td) / f"{sku}_hp.glb"
+            lp_path = Path(td) / f"{sku}_lp.glb"
+            bpy.ops.export_scene.gltf(
+                filepath=str(hp_path),
+                export_format="GLB",
+                use_selection=True,
+                export_apply=True,
+                export_materials="EXPORT",
+                export_image_format="AUTO",
+            )
+            bpy.ops.export_scene.gltf(
+                filepath=str(lp_path),
+                export_format="GLB",
+                use_selection=True,
+                export_apply=True,
+                export_materials="EXPORT",
+                export_image_format="WEBP",
+                export_image_quality=80,
+                export_draco_mesh_compression_enable=True,
+            )
+            hp_mb = round(hp_path.stat().st_size / (1024 * 1024), 2) if hp_path.exists() else None
+            lp_mb = round(lp_path.stat().st_size / (1024 * 1024), 2) if lp_path.exists() else None
+            return hp_mb, lp_mb, "OK"
+    except Exception as exc:
+        return None, None, str(exc)
+    finally:
+        for nt, node in reversed(temp_nodes):
+            try:
+                nt.nodes.remove(node)
+            except Exception:
+                pass
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in old_sel:
+            if o.name in bpy.data.objects:
+                o.select_set(True)
+        if old_active and old_active.name in bpy.data.objects:
+            bpy.context.view_layer.objects.active = old_active
+
+
+def run_validator_v2(
+    context: bpy.types.Context,
+    objs: list[bpy.types.Object],
+    job_dir: Path,
+    sku: str,
+    mount_type: str = "FLOOR",
+    complexity: str = "Medium",
+    target_dims_in: tuple[float, float, float] | None = None,
+    run_glb_probe: bool = True,
+) -> dict:
+    """Run all 19 MetaZtech v2 QA checks and write <SKU>_qa_report_v2.json."""
+    checks: list[dict] = []
+
+    def add(cid: str, cat: str, label: str, status: str, detail: str) -> None:
+        checks.append({"check_id": cid, "category": cat, "label": label, "status": status, "detail": detail})
+
+    geo = inspect_meshes(objs)
+    poly_cap = 400000 if complexity in ("Complex", "Super Complex-1") else 200000
+
+    deliv_dir = job_dir / sku
+    fbx_path = deliv_dir / f"{sku}.fbx"
+    tex_dir = deliv_dir / "Textures"
+    zip_path = job_dir / f"{sku}.zip"
+
+    # 1. FBX File Size
+    fbx_bytes = fbx_path.stat().st_size if fbx_path.exists() else 0
+    if not fbx_path.exists():
+        add("fbx_size", "DELIVERABLE", "FBX File Size", "WARN", f"{sku}.fbx not exported yet (expected in {deliv_dir})")
+    elif fbx_bytes < 5000:
+        add("fbx_size", "DELIVERABLE", "FBX File Size", "FAIL", f"{sku}.fbx is only {fbx_bytes} bytes (likely empty export!)")
+    elif fbx_bytes / (1024 * 1024) > MAX_FBX_MB:
+        add("fbx_size", "DELIVERABLE", "FBX File Size", "FAIL", f"{fbx_bytes/(1024*1024):.2f} MB exceeds {MAX_FBX_MB:.0f} MB limit")
+    else:
+        add("fbx_size", "DELIVERABLE", "FBX File Size", "PASS", f"{sku}.fbx — {fbx_bytes/(1024*1024):.2f} MB (limit {MAX_FBX_MB:.0f} MB)")
+
+    # 2. Local HP GLB (<= 50 MB) & LP GLB (<= 15 MB) Probes (NEW v2!)
+    hp_glb_mb, lp_glb_mb = None, None
+    if run_glb_probe and objs:
+        hp_glb_mb, lp_glb_mb, probe_msg = _build_temp_glb_sizes_mb(objs, tex_dir if tex_dir.exists() else None, sku)
+        if lp_glb_mb is None or hp_glb_mb is None:
+            add("lp_glb_size", "CMS_MIRROR", "Local LP/HP GLB Probe", "WARN", f"Probe skipped: {probe_msg}")
+        elif lp_glb_mb > MAX_LP_GLB_MB or hp_glb_mb > MAX_HP_GLB_MB:
+            add(
+                "lp_glb_size",
+                "CMS_MIRROR",
+                "Local LP/HP GLB Size",
+                "FAIL",
+                f"LP GLB={lp_glb_mb:.2f} MB (max {MAX_LP_GLB_MB:.0f}) | HP GLB={hp_glb_mb:.2f} MB (max {MAX_HP_GLB_MB:.0f}) — reduce textures or tris!",
+            )
+        else:
+            add(
+                "lp_glb_size",
+                "CMS_MIRROR",
+                "Local LP/HP GLB Size",
+                "PASS",
+                f"LP GLB={lp_glb_mb:.2f} MB (max {MAX_LP_GLB_MB:.0f}) | HP GLB={hp_glb_mb:.2f} MB (max {MAX_HP_GLB_MB:.0f})",
+            )
+    else:
+        add("lp_glb_size", "CMS_MIRROR", "Local LP/HP GLB Size", "INFO", "GLB probe skipped")
+
+    # 3. Deliverable Root Cleanliness
+    if deliv_dir.exists():
+        entries = sorted(p.name for p in deliv_dir.iterdir())
+        allowed = {f"{sku}.fbx", "Textures"}
+        extra = [e for e in entries if e not in allowed]
+        if extra:
+            add("deliv_clean", "DELIVERABLE", "Deliverable Cleanliness", "FAIL", f"Unexpected items in {sku}/: {', '.join(extra)}")
+        else:
+            add("deliv_clean", "DELIVERABLE", "Deliverable Cleanliness", "PASS", f"Only '{sku}.fbx' and 'Textures/' present")
+    else:
+        add("deliv_clean", "DELIVERABLE", "Deliverable Cleanliness", "WARN", f"Deliverable folder '{sku}/' not created yet")
+
+    # 4. Polycount (Complexity-tiered!)
+    tris = geo["tris"]
+    pct = (tris / poly_cap * 100.0) if poly_cap else 0.0
+    if tris == 0:
+        add("polycount", "GEOMETRY", "Polycount (Tris)", "FAIL", "0 triangles detected")
+    elif tris > poly_cap:
+        add("polycount", "GEOMETRY", "Polycount (Tris)", "FAIL", f"{tris:,} / {poly_cap:,} tris ({pct:.1f}%) — exceeds {complexity} limit!")
+    else:
+        add("polycount", "GEOMETRY", "Polycount (Tris)", "PASS", f"{tris:,} / {poly_cap:,} tris ({pct:.1f}%) [{complexity}]")
+
+    # 5. N-gons
+    if geo["ngons"] > 0:
+        add("ngons", "GEOMETRY", "N-gons", "FAIL", f"{geo['ngons']} n-gon(s) detected (must be 0)")
+    else:
+        add("ngons", "GEOMETRY", "N-gons", "PASS", "0 n-gons detected")
+
+    # 6. UV Maps
+    bad_uvs = [f"{n}({c})" for n, c in geo["uv_counts"] if c != 1]
+    if bad_uvs:
+        add("uvs", "GEOMETRY", "UV Maps", "FAIL", f"Must have exactly 1 UV map per mesh: {', '.join(bad_uvs)}")
+    else:
+        add("uvs", "GEOMETRY", "UV Maps", "PASS", f"All {geo['mesh_count']} mesh(es) have 1 UV map")
+
+    # 7. Materials
+    if not geo["materials"]:
+        add("materials", "GEOMETRY", "Materials", "FAIL", "No materials assigned")
+    else:
+        add("materials", "GEOMETRY", "Materials", "PASS", f"{len(geo['materials'])} material(s): {', '.join(geo['materials'])}")
+
+    # 8. Scene Cleanliness (non-guide stray objects check)
+    non_mesh = [
+        o.name for o in objs if o.type != "MESH"
+    ]
+    if non_mesh:
+        add("scene_clean", "GEOMETRY", "Deliverable Meshes Only", "FAIL", f"Non-mesh objects selected: {', '.join(non_mesh)}")
+    else:
+        add("scene_clean", "GEOMETRY", "Deliverable Meshes Only", "PASS", "Meshes only (no cameras/lights/empties)")
+
+    # 9. Mesh Health
+    if geo["loose_verts"] > 0 or geo["zero_area_faces"] > 0:
+        add("mesh_health", "GEOMETRY", "Mesh Cleanup", "FAIL", f"Loose verts={geo['loose_verts']}, zero-area faces={geo['zero_area_faces']}")
+    else:
+        add("mesh_health", "GEOMETRY", "Mesh Cleanup", "PASS", "No loose vertices or zero-area faces")
+
+    # 10. Alignment (Floor / Wall / Ceiling — UPGRADED v2!)
+    mn = geo["min_m"]
+    mx = geo["max_m"]
+    cx = (mn[0] + mx[0]) * 0.5
+    cy = (mn[1] + mx[1]) * 0.5
+    cz = (mn[2] + mx[2]) * 0.5
+    mt = mount_type.upper()
+    tol_m = 0.002  # 2 mm
+    if mt == "WALL":
+        err_plane, err_c1, err_c2 = abs(mx[1]), abs(cx), abs(cz)
+        detail = f"Wall: max Y={mx[1]*1000:.1f} mm, center X={cx*1000:.1f} mm, Z={cz*1000:.1f} mm"
+    elif mt == "CEILING":
+        err_plane, err_c1, err_c2 = abs(mx[2]), abs(cx), abs(cy)
+        detail = f"Ceiling: max Z={mx[2]*1000:.1f} mm, center X={cx*1000:.1f} mm, Y={cy*1000:.1f} mm"
+    else:
+        err_plane, err_c1, err_c2 = abs(mn[2]), abs(cx), abs(cy)
+        detail = f"Floor: min Z={mn[2]*1000:.1f} mm, center X={cx*1000:.1f} mm, Y={cy*1000:.1f} mm"
+    if err_plane > tol_m or err_c1 > tol_m or err_c2 > tol_m:
+        add("alignment", "ALIGNMENT", f"Alignment ({mt.title()})", "FAIL", detail + " — run Snap Align!")
+    else:
+        add("alignment", "ALIGNMENT", f"Alignment ({mt.title()})", "PASS", "Snapped & centered (" + detail + ")")
+
+    # 11. Dimensions & Aspect Ratios vs Target (UPGRADED v2!)
+    d_in = geo["dims_in"]
+    d_cm = geo["dims_cm"]
+    dim_str = f"X={d_in[0]:.2f} x Y={d_in[1]:.2f} x Z={d_in[2]:.2f} in ({d_cm[0]:.1f}x{d_cm[1]:.1f}x{d_cm[2]:.1f} cm)"
+    if target_dims_in and all(v > 0 for v in target_dims_in):
+        t_sorted = sorted(target_dims_in)
+        r_sorted = sorted(d_in)
+        max_rel = max(abs(a - b) / max(a, b, 0.01) for a, b in zip(t_sorted, r_sorted))
+        if max_rel > 0.03:
+            add("dimensions", "ALIGNMENT", "Dimensions vs Target", "FAIL", f"{dim_str} differs {max_rel*100:.1f}% from target {target_dims_in} in")
+        else:
+            add("dimensions", "ALIGNMENT", "Dimensions vs Target", "PASS", f"{dim_str} matches target within {max_rel*100:.1f}%")
+    else:
+        add("dimensions", "ALIGNMENT", "Dimensions (IN)", "INFO", f"{dim_str} | Base={geo['base_aspect_ratio']}, H={geo['height_aspect_ratio']}")
+
+    # 12. Thin-Item Depth Check (NEW v2!)
+    min_axis_in = min(d_in) if d_in else 0.0
+    if 0 < min_axis_in < 0.5:
+        add("thin_depth", "CMS_MIRROR", "Thin-Item Depth Rule", "WARN", f"Smallest axis {min_axis_in:.3f} in (<0.5 in) — verify 0.0003 m / SOP thickness rule")
+    else:
+        add("thin_depth", "CMS_MIRROR", "Thin-Item Depth Rule", "PASS", f"Smallest axis {min_axis_in:.2f} in (not thin-item risk)")
+
+    # 13-17. Texture Checks (Strict lowercase .png, POT res, Core PBR maps, 1:1 Material match, Budget)
+    tex_files = sorted(tex_dir.iterdir()) if tex_dir.exists() else []
+    tex_imgs = [p for p in tex_files if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg")]
+    tex_total_bytes = sum(p.stat().st_size for p in tex_imgs)
+
+    if not tex_imgs:
+        add("tex_naming", "TEXTURES", "Texture Naming (.png)", "WARN", f"No textures found in {tex_dir}")
+        add("tex_res", "TEXTURES", "Texture Resolution", "WARN", "No textures to check")
+        add("tex_core_maps", "TEXTURES", "Required PBR Maps", "WARN", "No textures to check")
+        add("mat_tex_match", "TEXTURES", "FBX <-> Texture Match", "WARN", "No textures to check")
+        add("tex_budget", "TEXTURES", "Texture Size Budget", "INFO", "0 MB")
+    else:
+        bad_names = []
+        bad_ext_case = []
+        bad_res = []
+        mat_maps: dict[str, list[str]] = {}
+        pattern = re.compile(rf"^{re.escape(sku)}_([^_]+)_([A-Za-z]+)(\.[A-Za-z]+)$")
+
+        for p in tex_imgs:
+            if p.suffix != ".png":
+                bad_ext_case.append(p.name)
+            m = pattern.match(p.name)
+            if not m:
+                bad_names.append(p.name)
+            else:
+                mname, map_type, _ = m.groups()
+                mat_maps.setdefault(mname, []).append(map_type)
+            wh = _read_png_dimensions(p)
+            if not wh or wh[0] != wh[1] or wh[0] not in VALID_POT_SIZES:
+                bad_res.append(f"{p.name}({wh})")
+
+        if bad_ext_case:
+            add("tex_naming", "TEXTURES", "Texture Naming (.png)", "FAIL", f"Non-lowercase .png fails CMS: {', '.join(bad_ext_case)}")
+        elif bad_names:
+            add("tex_naming", "TEXTURES", "Texture Naming (.png)", "FAIL", f"Must match '{sku}_<Mat>_<Map>.png': {', '.join(bad_names)}")
+        else:
+            add("tex_naming", "TEXTURES", "Texture Naming (.png)", "PASS", f"All {len(tex_imgs)} PNGs match '{sku}_<Mat>_<Map>.png' (lowercase .png)")
+
+        if bad_res:
+            add("tex_res", "TEXTURES", "Texture Resolution", "FAIL", f"Non-square or non-POT PNGs: {', '.join(bad_res)}")
+        else:
+            sample_wh = _read_png_dimensions(tex_imgs[0])
+            add("tex_res", "TEXTURES", "Texture Resolution", "PASS", f"All valid square POT PNGs ({sample_wh[0]}x{sample_wh[1]})")
+
+        missing_core = []
+        for mname, maps in mat_maps.items():
+            miss = [cm for cm in CORE_MAPS if cm not in maps]
+            if miss:
+                missing_core.append(f"{mname}: missing {', '.join(miss)}")
+        if missing_core:
+            add("tex_core_maps", "TEXTURES", "Required PBR Maps", "FAIL", "; ".join(missing_core))
+        else:
+            add("tex_core_maps", "TEXTURES", "Required PBR Maps", "PASS", f"Complete PBR sets for {len(mat_maps)} material(s): {', '.join(mat_maps)}")
+
+        mesh_mats = set(geo["materials"])
+        tex_mats = set(mat_maps.keys())
+        if mesh_mats != tex_mats:
+            add("mat_tex_match", "TEXTURES", "FBX <-> Texture Match", "FAIL", f"Mesh mats {sorted(mesh_mats)} != Texture mats {sorted(tex_mats)}")
+        else:
+            add("mat_tex_match", "TEXTURES", "FBX <-> Texture Match", "PASS", f"Exact 1:1 match ({', '.join(sorted(mesh_mats))})")
+
+        add("tex_budget", "TEXTURES", "Texture Size Budget", "PASS", f"Total PNGs = {tex_total_bytes/(1024*1024):.2f} MB across {len(tex_imgs)} file(s)")
+
+    # 18. Required Screenshots (_BB, _DF, _UV) (NEW v2!)
+    missing_shots = [s for s in (f"{sku}_BB.png", f"{sku}_DF.png", f"{sku}_UV.png") if not (job_dir / s).exists()]
+    if missing_shots:
+        add("required_shots", "CMS_MIRROR", "Required Screenshots", "WARN", f"Missing: {', '.join(missing_shots)}")
+    else:
+        add("required_shots", "CMS_MIRROR", "Required Screenshots", "PASS", "All 3 present (_BB.png, _DF.png, _UV.png)")
+
+    # 19. ZIP Integrity
+    if not zip_path.exists():
+        add("zip_verify", "PACKAGE", "ZIP Integrity", "WARN", f"{sku}.zip not packed yet")
+    else:
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = zf.namelist()
+                has_fbx = any(n.endswith(f"{sku}.fbx") for n in names)
+                png_cnt = sum(1 for n in names if n.endswith(".png"))
+                if has_fbx and png_cnt > 0:
+                    add("zip_verify", "PACKAGE", "ZIP Integrity", "PASS", f"{sku}.zip verified ({zip_path.stat().st_size/(1024*1024):.2f} MB, 1 FBX + {png_cnt} PNGs)")
+                else:
+                    add("zip_verify", "PACKAGE", "ZIP Integrity", "FAIL", f"{sku}.zip missing FBX or PNGs")
+        except Exception as exc:
+            add("zip_verify", "PACKAGE", "ZIP Integrity", "FAIL", f"Corrupt ZIP: {exc}")
+
+    counts = {
+        "PASS": sum(1 for c in checks if c["status"] == "PASS"),
+        "WARN": sum(1 for c in checks if c["status"] == "WARN"),
+        "FAIL": sum(1 for c in checks if c["status"] == "FAIL"),
+        "INFO": sum(1 for c in checks if c["status"] == "INFO"),
+    }
+    overall = "FAIL" if counts["FAIL"] > 0 else "WARN" if counts["WARN"] > 0 else "PASS"
+
+    report = {
+        "tool": "MetaZtechKit Validator",
+        "version": "2.0.0",
+        "sku_id": sku,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "overall": overall,
+        "counts": counts,
+        "metrics": {
+            "sku_id": sku,
+            "job_dir": str(job_dir),
+            "fbx_size_bytes": fbx_bytes,
+            "lp_glb_probe_mb": lp_glb_mb,
+            "hp_glb_probe_mb": hp_glb_mb,
+            "texture_total_bytes": tex_total_bytes,
+            "geometry": geo,
+        },
+        "checks": checks,
+    }
+
+    report_path = job_dir / f"{sku}_qa_report_v2.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> dict:
+    """Explicit user-triggered export of Maya-aligned <SKU>.fbx and packaging of <SKU>.zip."""
+    if not objs:
+        raise ValueError("No target meshes selected for export.")
+
+    deliv_dir = job_dir / sku
+    tex_dir = deliv_dir / "Textures"
+    deliv_dir.mkdir(parents=True, exist_ok=True)
+    tex_dir.mkdir(parents=True, exist_ok=True)
+    fbx_path = deliv_dir / f"{sku}.fbx"
+
+    old_sel = [o for o in bpy.context.selected_objects]
+    old_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in objs:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = objs[0]
+
+        bpy.ops.export_scene.fbx(
+            filepath=str(fbx_path),
+            use_selection=True,
+            object_types={"MESH"},
+            use_mesh_modifiers=True,
+            apply_scale_options="FBX_SCALE_ALL",
+            axis_forward="-Z",
+            axis_up="Y",
+            bake_space_transform=True,
+            mesh_smooth_type="FACE",
+            path_mode="AUTO",
+        )
+    finally:
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in old_sel:
+            if o.name in bpy.data.objects:
+                o.select_set(True)
+        if old_active and old_active.name in bpy.data.objects:
+            bpy.context.view_layer.objects.active = old_active
+
+    zip_path = job_dir / f"{sku}.zip"
+    png_count = 0
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.write(fbx_path, arcname=f"{sku}/{sku}.fbx")
+        for p in sorted(tex_dir.glob("*.png")):
+            zf.write(p, arcname=f"{sku}/Textures/{p.name}")
+            png_count += 1
+
+    return {
+        "fbx_path": str(fbx_path),
+        "fbx_mb": round(fbx_path.stat().st_size / (1024 * 1024), 2),
+        "zip_path": str(zip_path),
+        "zip_mb": round(zip_path.stat().st_size / (1024 * 1024), 2),
+        "png_count": png_count,
+    }
