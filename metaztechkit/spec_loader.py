@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import bpy
 
+from .alignment import use_inches
+
 DEFAULT_JOBS_ROOT = Path(r"D:\SharedFolder\MetaZTech_Nitesh\Jobs")
 
 
@@ -60,6 +62,7 @@ def find_job_spec_for_blend() -> Path | None:
 
 def apply_job_spec_to_scene(scene: bpy.types.Scene, spec_path: Path) -> dict:
     data = json.loads(spec_path.read_text(encoding="utf-8"))
+    use_inches(scene)
     props = scene.mz_kit
     job = data.get("job") or {}
     vb = data.get("validation_budget") or {}

@@ -1,8 +1,10 @@
 """MetaZtechKit Blender 4.5 Properties, Operators & Sidebar UI (N-Panel -> MetaZtech)."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 from .alignment import (
@@ -13,6 +15,7 @@ from .alignment import (
     scale_objects_to_target,
     snap_objects_to_mount,
     toggle_guides,
+    use_inches,
 )
 from .captures import capture_bb_png, capture_df_png, capture_uv_png
 from .hygiene import clean_meshes, inspect_meshes
@@ -82,6 +85,20 @@ def _resolve_job_dir_and_sku(context: bpy.types.Context) -> tuple[Path, str]:
     if not sku:
         sku = jdir.name.upper()
     return jdir, sku
+
+
+@persistent
+def _inches_on_load(_path) -> None:
+    """Switch MetaZtech job files to inches when opened. Other .blend files are left alone."""
+    blend = Path(bpy.data.filepath)
+    is_job = bool(bpy.data.filepath) and (
+        re.match(r"MAYA\d", blend.name, re.IGNORECASE) is not None
+        or (blend.parent / "job_spec.json").is_file()
+        or (blend.parent.parent / "job_spec.json").is_file()
+    )
+    for scene in bpy.data.scenes:
+        if is_job or scene.mz_kit.sku_code:
+            use_inches(scene)
 
 
 class MZ_OT_load_job_spec(bpy.types.Operator):
@@ -215,6 +232,7 @@ class MZ_OT_capture_sheet(bpy.types.Operator):
         if not objs:
             self.report({"ERROR"}, "No target meshes found.")
             return {"CANCELLED"}
+        use_inches(context.scene)
         jdir, sku = _resolve_job_dir_and_sku(context)
         written = []
         if self.kind in ("BB", "ALL"):
@@ -280,6 +298,7 @@ class MZ_OT_export_and_pack(bpy.types.Operator):
         if not objs:
             self.report({"ERROR"}, "No target meshes found.")
             return {"CANCELLED"}
+        use_inches(context.scene)
         jdir, sku = _resolve_job_dir_and_sku(context)
         try:
             res = export_fbx_and_pack_zip(objs, jdir, sku)
@@ -439,9 +458,12 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.mz_kit = bpy.props.PointerProperty(type=MZKitProperties)
+    bpy.app.handlers.load_post.append(_inches_on_load)
 
 
 def unregister():
+    if _inches_on_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_inches_on_load)
     if hasattr(bpy.types.Scene, "mz_kit"):
         del bpy.types.Scene.mz_kit
     for cls in reversed(CLASSES):

@@ -115,8 +115,7 @@ def _dimension_lines(min_v: Vector, max_v: Vector) -> list[tuple]:
     over = 1.15
 
     def item(name, value, col, a, b, out):
-        metres = f"{value:.2f}" if value >= 0.1 else f"{value:.3g}"
-        label = f"{name}: {metres} m ({value / IN_TO_M:.2f} in)"
+        label = f"{name}: {value / IN_TO_M:.2f} in"
         return label, col, (a + out, b + out), ((a, a + out * over), (b, b + out * over))
 
     return [

@@ -10,6 +10,14 @@ GUIDES_COLLECTION = "_MZ_GUIDES"
 IN_TO_M = 0.0254
 
 
+def use_inches(scene: bpy.types.Scene) -> None:
+    """Show the scene in Imperial inches. 1 Blender unit stays 1 m, so geometry and FBX size do not change."""
+    units = scene.unit_settings
+    units.system = "IMPERIAL"
+    units.length_unit = "INCHES"
+    units.scale_length = 1.0
+
+
 def get_target_meshes(context: bpy.types.Context) -> list[bpy.types.Object]:
     """Return selected non-guide meshes, or the single SKU mesh if nothing selected."""
     sel = [
