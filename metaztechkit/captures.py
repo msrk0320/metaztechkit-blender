@@ -1,18 +1,21 @@
 """Automated QA check captures: <SKU>_UV.png, <SKU>_BB.png, and <SKU>_DF.png.
 
-Works in both interactive Blender 4.5 and headless (-b) mode with zero external Python packages.
-Always restores the user's scene render engine, camera, resolution, and object visibility.
+_BB and _DF are drawn with viewport shading (Solid / Material Preview), never a render.
+Always restores the user's viewport shading, overlays and object visibility.
 """
 from __future__ import annotations
 
 import math
 from pathlib import Path
 
+import blf
 import bpy
-import bmesh
-from mathutils import Vector
+import gpu
+import numpy as np
+from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix, Vector
 
-from .alignment import combined_world_bbox, GUIDES_COLLECTION
+from .alignment import IN_TO_M, combined_world_bbox
 
 
 def _draw_line_buf(buf: list[float], w: int, h: int, x0: int, y0: int, x1: int, y1: int, rgba: tuple[float, float, float, float]) -> None:
@@ -95,243 +98,222 @@ def capture_uv_png(objs: list[bpy.types.Object], out_path: Path, size: int = 204
     return out_path
 
 
-def _frame_camera_for_bbox(cam_obj: bpy.types.Object, min_v: Vector, max_v: Vector, az_deg: float = -36.0, el_deg: float = 22.0) -> None:
-    center = (min_v + max_v) * 0.5
-    size = max_v - min_v
-    radius = max(size.length * 0.5, 0.05)
+# Viewport capture: lens 50 mm on a 36 mm sensor, drawn at 2x size and scaled down for clean edges.
+_TAN_HALF_FOV = 36.0 / (2.0 * 50.0)
+_SUPERSAMPLE = 2
+_WIRE_COL = (0.80, 0.80, 0.80, 1.0)
+_WIDTH_COL = (1.0, 0.33, 0.37, 1.0)
+_LENGTH_COL = (0.54, 0.85, 0.20, 1.0)
+_HEIGHT_COL = (0.30, 0.60, 1.0, 1.0)
 
-    cam_obj.data.lens = 50.0
-    cam_obj.data.clip_start = 0.005
-    cam_obj.data.clip_end = 1000.0
 
-    # Distance to comfortably frame bounding sphere with ~18% margin
-    fov = 2.0 * math.atan(cam_obj.data.sensor_width / (2.0 * cam_obj.data.lens))
-    dist = (radius / math.sin(fov * 0.5)) * 1.28
+def _dimension_lines(min_v: Vector, max_v: Vector) -> list[tuple]:
+    """(label, colour, dimension line, extension lines) for W (X), L (Y) and H (Z), placed outside the box."""
+    dims = max_v - min_v
+    off = max(dims) * 0.10
+    ox, oy = Vector((off, 0, 0)), Vector((0, off, 0))
+    over = 1.15
 
-    az = math.radians(az_deg)
-    el = math.radians(el_deg)
+    def item(name, value, col, a, b, out):
+        metres = f"{value:.2f}" if value >= 0.1 else f"{value:.3g}"
+        label = f"{name}: {metres} m ({value / IN_TO_M:.2f} in)"
+        return label, col, (a + out, b + out), ((a, a + out * over), (b, b + out * over))
+
+    return [
+        item("Width", dims.x, _WIDTH_COL, min_v, Vector((max_v.x, min_v.y, min_v.z)), -oy),
+        item("Length", dims.y, _LENGTH_COL, min_v, Vector((min_v.x, max_v.y, min_v.z)), -ox),
+        item("Height", dims.z, _HEIGHT_COL, Vector((max_v.x, min_v.y, min_v.z)), Vector((max_v.x, min_v.y, max_v.z)), ox),
+    ]
+
+
+def _fit_view(points: list[Vector], aspect: float, fill: float, az_deg: float = -36.0, el_deg: float = 22.0) -> tuple[Matrix, Matrix]:
+    """View and projection matrices that centre the points and fill the given share of the frame."""
+    az, el = math.radians(az_deg), math.radians(el_deg)
     # Front is -Y in Blender
-    dir_vec = Vector((
-        math.sin(az) * math.cos(el),
-        -math.cos(az) * math.cos(el),
-        math.sin(el),
+    back = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
+    rot = back.to_track_quat("Z", "Y").to_matrix()
+    local = [rot.transposed() @ p for p in points]
+    tx, ty = _TAN_HALF_FOV * fill, _TAN_HALF_FOV / aspect * fill
+
+    # Camera on local axes: each side of the frame gives a linear bound, so solve x and y exactly.
+    def solve(axis: int, t: float) -> tuple[float, float]:
+        hi = max(p[axis] + t * p.z for p in local)
+        lo = min(p[axis] - t * p.z for p in local)
+        return (hi - lo) / (2 * t), (hi + lo) / 2
+
+    z_x, cx = solve(0, tx)
+    z_y, cy = solve(1, ty)
+    cz = max(z_x, z_y)
+    near_z, far_z = max(p.z for p in local), min(p.z for p in local)
+    depth = max(near_z - far_z, 1e-4)
+    cz = max(cz, near_z + depth * 0.05)
+    # The looser axis still has room: re-centre it on its projected extents.
+    if z_x < cz:
+        cx = _centre_axis(local, 0, cz)
+    if z_y < cz:
+        cy = _centre_axis(local, 1, cz)
+
+    cam = Matrix.Translation(rot @ Vector((cx, cy, cz))) @ rot.to_4x4()
+    near, far = (cz - near_z) * 0.5, (cz - far_z) * 2.0
+    proj = Matrix((
+        (1 / _TAN_HALF_FOV, 0, 0, 0),
+        (0, aspect / _TAN_HALF_FOV, 0, 0),
+        (0, 0, -(far + near) / (far - near), -2 * far * near / (far - near)),
+        (0, 0, -1, 0),
     ))
-    cam_obj.location = center + dir_vec * dist
-    look = (center - cam_obj.location).normalized()
-    cam_obj.rotation_euler = look.to_track_quat("-Z", "Y").to_euler()
+    return cam.inverted(), proj
 
 
-def _create_wire_bbox_object(min_v: Vector, max_v: Vector) -> bpy.types.Object:
-    mesh = bpy.data.meshes.new("_MZ_TMP_BB_WIRE")
-    bm = bmesh.new()
-    # Build 12 thin tubes so the wireframe renders cleanly in Workbench & Eevee/Cycles
-    corners = [
-        Vector((min_v.x, min_v.y, min_v.z)),
-        Vector((max_v.x, min_v.y, min_v.z)),
-        Vector((max_v.x, max_v.y, min_v.z)),
-        Vector((min_v.x, max_v.y, min_v.z)),
-        Vector((min_v.x, min_v.y, max_v.z)),
-        Vector((max_v.x, min_v.y, max_v.z)),
-        Vector((max_v.x, max_v.y, max_v.z)),
-        Vector((min_v.x, max_v.y, max_v.z)),
-    ]
-    edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ]
-    thickness = max((max_v - min_v).length * 0.0022, 0.0012)
-    for a, b in edges:
-        p0, p1 = corners[a], corners[b]
-        vec = p1 - p0
-        length = vec.length
-        if length < 1e-6:
-            continue
-        mid = (p0 + p1) * 0.5
-        rot = vec.normalized().to_track_quat("Z", "Y").to_matrix().to_4x4()
-        mat = rot.copy()
-        mat.translation = mid
-        bmesh.ops.create_cone(
-            bm,
-            cap_ends=True,
-            cap_tris=False,
-            segments=6,
-            radius1=thickness,
-            radius2=thickness,
-            depth=length,
-            matrix=mat,
-        )
-    bm.to_mesh(mesh)
-    bm.free()
-    obj = bpy.data.objects.new("_MZ_TMP_BB_WIRE", mesh)
-    mat = bpy.data.materials.new("_MZ_TMP_BB_MAT")
-    mat.diffuse_color = (0.78, 0.82, 0.88, 1.0)
-    obj.data.materials.append(mat)
-    return obj
+def _centre_axis(local: list[Vector], axis: int, cz: float) -> float:
+    c = sum(p[axis] for p in local) / len(local)
+    for _ in range(8):
+        proj = [((p[axis] - c) / (cz - p.z), cz - p.z) for p in local]
+        (hi, hi_d), (lo, lo_d) = max(proj), min(proj)
+        c += (hi + lo) / (1 / hi_d + 1 / lo_d)
+    return c
 
 
-def _render_with_temp_setup(
-    context: bpy.types.Context,
-    objs: list[bpy.types.Object],
-    out_path: Path,
-    mode: str,
-    res_x: int = 1280,
-    res_y: int = 1024,
-) -> Path:
-    scene = context.scene
+def _draw_bb_overlay(min_v: Vector, max_v: Vector, persp: Matrix, w: int, h: int) -> None:
+    """Draw the box wireframe and the coloured dimension lines with labels over the viewport image."""
+    def px(p: Vector) -> Vector:
+        v = persp @ p.to_4d()
+        return Vector(((v.x / v.w * 0.5 + 0.5) * w, (v.y / v.w * 0.5 + 0.5) * h, 0.0))
+
+    shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+
+    def lines(points: list[Vector], col: tuple, width: float) -> None:
+        batch = batch_for_shader(shader, "LINES", {"pos": points})
+        shader.bind()
+        shader.uniform_float("viewportSize", (w, h))
+        shader.uniform_float("lineWidth", width)
+        shader.uniform_float("color", col)
+        batch.draw(shader)
+
+    c = [Vector((x, y, z)) for z in (min_v.z, max_v.z) for y in (min_v.y, max_v.y) for x in (min_v.x, max_v.x)]
+    edges = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+
+    gpu.state.blend_set("ALPHA")
+    with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+        # Box edges in 3D so the product hides the ones behind it
+        gpu.matrix.load_matrix(Matrix.Identity(4))
+        gpu.matrix.load_projection_matrix(persp)
+        gpu.state.depth_test_set("LESS_EQUAL")
+        lines([c[i] for e in edges for i in e], _WIRE_COL, 1.5 * _SUPERSAMPLE)
+        gpu.state.depth_test_set("NONE")
+
+        gpu.matrix.load_projection_matrix(Matrix((
+            (2 / w, 0, 0, -1), (0, 2 / h, 0, -1), (0, 0, -1, 0), (0, 0, 0, 1),
+        )))
+        font = 0
+        blf.size(font, 20 * _SUPERSAMPLE)
+        flat = gpu.shader.from_builtin("UNIFORM_COLOR")
+        items = _dimension_lines(min_v, max_v)
+        for _, col, dim, ext in items:
+            a, b = px(dim[0]), px(dim[1])
+            pts = [a, b] + [px(p) for pair in ext for p in pair]
+            along = (b - a).normalized() if (b - a).length > 1 else Vector((1, 0, 0))
+            tick = Vector((along.x - along.y, along.x + along.y, 0)) * 7 * _SUPERSAMPLE
+            pts += [a - tick, a + tick, b - tick, b + tick]
+            lines(pts, col, 2.0 * _SUPERSAMPLE)
+        for label, col, dim, _ in items:
+            mid = (px(dim[0]) + px(dim[1])) / 2
+            tw, th = blf.dimensions(font, label)
+            pad = 8 * _SUPERSAMPLE
+            # Sit beside the line, away from the product: Length to the left, Width and Height to the right
+            out = (mid - px((min_v + max_v) / 2)).normalized()
+            mid.x += math.copysign(tw / 2 + pad * 2, out.x)
+            mid.y += out.y * (th / 2 + pad * 2)
+            # Keep the whole label inside the picture
+            x = min(max(mid.x - tw / 2, pad * 2), w - tw - pad * 2)
+            y = min(max(mid.y - th / 2, pad * 2), h - th - pad * 2)
+            x0, y0, x1, y1 = x - pad, y - pad, x + tw + pad, y + th + pad
+            flat.bind()
+            flat.uniform_float("color", (0.08, 0.08, 0.08, 0.92))
+            batch_for_shader(flat, "TRIS", {"pos": [(x0, y0, 0), (x1, y0, 0), (x1, y1, 0), (x0, y0, 0), (x1, y1, 0), (x0, y1, 0)]}).draw(flat)
+            blf.color(font, *col)
+            blf.position(font, x, y, 0)
+            blf.draw(font, label)
+    gpu.state.blend_set("NONE")
+
+
+def _find_view3d(context: bpy.types.Context) -> tuple[bpy.types.SpaceView3D, bpy.types.Region]:
+    areas = [context.area] if context.area else []
+    for win in context.window_manager.windows:
+        areas.extend(win.screen.areas)
+    for area in areas:
+        if area.type == "VIEW_3D":
+            return area.spaces.active, next(r for r in area.regions if r.type == "WINDOW")
+    raise RuntimeError("Open a 3D Viewport to take QA captures.")
+
+
+def _capture_viewport(context: bpy.types.Context, objs: list[bpy.types.Object], out_path: Path, mode: str, res_x: int = 1280, res_y: int = 1024) -> Path:
+    """Draw the target meshes with viewport shading (Solid for BB, Material Preview for DF) and save a PNG."""
+    space, region = _find_view3d(context)
+    shading = space.shading
     min_v, max_v = combined_world_bbox(objs)
+    points = [Vector((x, y, z)) for x in (min_v.x, max_v.x) for y in (min_v.y, max_v.y) for z in (min_v.z, max_v.z)]
+    if mode == "BB":
+        points += [p for _, _, dim, ext in _dimension_lines(min_v, max_v) for pair in (dim, *ext) for p in pair]
+    view, proj = _fit_view(points, res_x / res_y, fill=0.86 if mode == "BB" else 0.95)
 
-    # Save user state
-    old_engine = scene.render.engine
-    old_cam = scene.camera
-    old_rx, old_ry, old_pct = scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage
-    old_fp = scene.render.filepath
-    old_fmt = scene.render.image_settings.file_format
-    old_stamp_use = scene.render.use_stamp
-    old_stamp_note_use = scene.render.use_stamp_note
-    old_stamp_note = scene.render.stamp_note_text
-    old_stamp_fields = (
-        scene.render.use_stamp_date,
-        scene.render.use_stamp_time,
-        scene.render.use_stamp_render_time,
-        scene.render.use_stamp_frame,
-        scene.render.use_stamp_camera,
-        scene.render.use_stamp_scene,
-        scene.render.use_stamp_filename,
-    )
-    old_hide = {o.name: o.hide_render for o in scene.objects}
+    w, h = res_x * _SUPERSAMPLE, res_y * _SUPERSAMPLE
+    old_type, old_overlays = shading.type, space.overlay.show_overlays
+    old_hidden = {o: o.hide_get() for o in context.view_layer.objects}
+    saved: dict[str, object] = {}
 
-    temp_objs: list[bpy.types.Object] = []
-    temp_data = []
+    def set_shading(**values) -> None:
+        for key, value in values.items():
+            saved[key] = getattr(shading, key)
+            setattr(shading, key, value)
 
+    offscreen = gpu.types.GPUOffScreen(w, h)
+    img = None
     try:
-        target_names = {o.name for o in objs}
-        for o in scene.objects:
-            if o.type == "MESH":
-                o.hide_render = o.name not in target_names
-            elif any(c.name == GUIDES_COLLECTION for c in o.users_collection):
-                o.hide_render = True
-
-        cam_data = bpy.data.cameras.new("_MZ_TMP_CAM")
-        cam_obj = bpy.data.objects.new("_MZ_TMP_CAM", cam_data)
-        scene.collection.objects.link(cam_obj)
-        temp_objs.append(cam_obj)
-        temp_data.append(cam_data)
-        _frame_camera_for_bbox(cam_obj, min_v, max_v)
-        scene.camera = cam_obj
-
-        scene.render.resolution_x = res_x
-        scene.render.resolution_y = res_y
-        scene.render.resolution_percentage = 100
-        scene.render.image_settings.file_format = "PNG"
-        scene.render.filepath = str(out_path)
-
-        dims_m = max_v - min_v
-        dims_in = dims_m / 0.0254
-
+        for o in old_hidden:
+            o.hide_set(o not in objs)
+        space.overlay.show_overlays = False
         if mode == "BB":
-            wire_obj = _create_wire_bbox_object(min_v, max_v)
-            scene.collection.objects.link(wire_obj)
-            temp_objs.append(wire_obj)
-            temp_data.append(wire_obj.data)
-            scene.render.engine = "BLENDER_WORKBENCH"
-            scene.display.shading.light = "STUDIO"
-            scene.display.shading.color_type = "SINGLE"
-            scene.display.shading.single_color = (0.55, 0.56, 0.58)
-            scene.display.shading.show_cavity = True
-
-            # Stamp exact dimensions cleanly onto the _BB capture
-            scene.render.use_stamp = True
-            scene.render.use_stamp_date = False
-            scene.render.use_stamp_time = False
-            scene.render.use_stamp_render_time = False
-            scene.render.use_stamp_frame = False
-            scene.render.use_stamp_camera = False
-            scene.render.use_stamp_scene = False
-            scene.render.use_stamp_filename = False
-            scene.render.use_stamp_note = True
-            scene.render.stamp_font_size = 24
-            scene.render.stamp_note_text = (
-                f"W(X): {dims_m.x:.2f}m ({dims_in.x:.2f}in)  |  "
-                f"L(Y): {dims_m.y:.2f}m ({dims_in.y:.2f}in)  |  "
-                f"H(Z): {dims_m.z:.2f}m ({dims_in.z:.2f}in)"
-            )
+            shading.type = "SOLID"
+            set_shading(light="STUDIO", color_type="SINGLE", single_color=(0.8, 0.8, 0.8),
+                        background_type="THEME", show_cavity=True, show_xray=False)
         else:
-            # DF: Clean textured/diffuse render (Workbench TEXTURE if no lights/Cycles/Eevee)
-            # In headless (-b), BLENDER_WORKBENCH + TEXTURE or CYCLES works reliably without OpenGL context crashes
-            if bpy.app.background:
-                scene.render.engine = "CYCLES"
-                scene.cycles.device = "CPU"
-                scene.cycles.samples = 16
-                scene.cycles.use_denoising = False
-                # Add neutral 3-point studio light if scene has no lights
-                has_light = any(o.type == "LIGHT" and not o.hide_render for o in scene.objects)
-                if not has_light:
-                    span = max(dims_m.length, 0.5)
-                    center = (min_v + max_v) * 0.5
-                    for lname, loc, energy in (
-                        ("_MZ_KEY", center + Vector((span * 1.5, -span * 1.8, span * 1.5)), 250 * span * span),
-                        ("_MZ_FILL", center + Vector((-span * 1.8, -span * 1.2, span * 0.8)), 120 * span * span),
-                        ("_MZ_RIM", center + Vector((0.0, span * 2.0, span * 1.4)), 140 * span * span),
-                    ):
-                        ldata = bpy.data.lights.new(lname, type="AREA")
-                        ldata.energy = max(energy, 40.0)
-                        ldata.size = span
-                        lobj = bpy.data.objects.new(lname, ldata)
-                        lobj.location = loc
-                        lobj.rotation_euler = (center - loc).normalized().to_track_quat("-Z", "Y").to_euler()
-                        scene.collection.objects.link(lobj)
-                        temp_objs.append(lobj)
-                        temp_data.append(ldata)
-            else:
-                avail_engines = {item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items}
-                scene.render.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in avail_engines else "BLENDER_EEVEE_NEXT"
-            scene.render.use_stamp = False
+            shading.type = "MATERIAL"
+            set_shading(use_scene_lights=False, use_scene_world=False, studiolight_background_alpha=0.0)
+        context.view_layer.update()
+
+        offscreen.draw_view3d(context.scene, context.view_layer, space, region, view, proj, do_color_management=True)
+        with offscreen.bind():
+            if mode == "BB":
+                _draw_bb_overlay(min_v, max_v, proj @ view, w, h)
+            buf = gpu.state.active_framebuffer_get().read_color(0, 0, w, h, 4, 0, "FLOAT")
+        buf.dimensions = w * h * 4
+        s = _SUPERSAMPLE
+        px = np.array(buf, dtype=np.float32).reshape(res_y, s, res_x, s, 4).mean(axis=(1, 3))
+        px[..., 3] = 1.0
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        bpy.ops.render.render(write_still=True)
+        img = bpy.data.images.new("_MZ_CAPTURE_TMP", width=res_x, height=res_y, alpha=False)
+        img.pixels.foreach_set(px.ravel())
+        img.filepath_raw = str(out_path)
+        img.file_format = "PNG"
+        img.save()
     finally:
-        # Clean up temporary helpers and restore scene completely
-        for o in temp_objs:
-            if o.name in bpy.data.objects:
-                bpy.data.objects.remove(o, do_unlink=True)
-        for d in temp_data:
-            if d and d.users == 0:
-                if isinstance(d, bpy.types.Mesh):
-                    bpy.data.meshes.remove(d)
-                elif isinstance(d, bpy.types.Camera):
-                    bpy.data.cameras.remove(d)
-                elif isinstance(d, bpy.types.Light):
-                    bpy.data.lights.remove(d)
-        for name, hr in old_hide.items():
-            if name in bpy.data.objects:
-                bpy.data.objects[name].hide_render = hr
-        scene.render.engine = old_engine
-        scene.camera = old_cam
-        scene.render.resolution_x = old_rx
-        scene.render.resolution_y = old_ry
-        scene.render.resolution_percentage = old_pct
-        scene.render.filepath = old_fp
-        scene.render.image_settings.file_format = old_fmt
-        scene.render.use_stamp = old_stamp_use
-        scene.render.use_stamp_note = old_stamp_note_use
-        scene.render.stamp_note_text = old_stamp_note
-        (
-            scene.render.use_stamp_date,
-            scene.render.use_stamp_time,
-            scene.render.use_stamp_render_time,
-            scene.render.use_stamp_frame,
-            scene.render.use_stamp_camera,
-            scene.render.use_stamp_scene,
-            scene.render.use_stamp_filename,
-        ) = old_stamp_fields
-
+        offscreen.free()
+        if img:
+            bpy.data.images.remove(img)
+        # Restore mode-specific settings while their shading type is still active
+        for key, value in saved.items():
+            setattr(shading, key, value)
+        shading.type = old_type
+        space.overlay.show_overlays = old_overlays
+        for o, hidden in old_hidden.items():
+            o.hide_set(hidden)
     return out_path
 
 
 def capture_bb_png(context: bpy.types.Context, objs: list[bpy.types.Object], out_path: Path) -> Path:
-    return _render_with_temp_setup(context, objs, out_path, mode="BB")
+    return _capture_viewport(context, objs, out_path, mode="BB")
 
 
 def capture_df_png(context: bpy.types.Context, objs: list[bpy.types.Object], out_path: Path) -> Path:
-    return _render_with_temp_setup(context, objs, out_path, mode="DF")
+    return _capture_viewport(context, objs, out_path, mode="DF")

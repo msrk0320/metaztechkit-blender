@@ -273,7 +273,7 @@ class MZ_OT_validate_v2(bpy.types.Operator):
 class MZ_OT_export_and_pack(bpy.types.Operator):
     bl_idname = "mz.export_and_pack"
     bl_label = "Export FBX & Pack ZIP"
-    bl_description = "Export Maya-aligned <SKU>.fbx into <SKU>/ and pack <SKU>.zip with Textures/*.png"
+    bl_description = "Export Maya-aligned <SKU>.fbx into <SKU>/ and pack <SKU>.zip with exactly named Textures/<SKU>_<Material>_<Map>.png"
 
     def execute(self, context):
         objs = get_target_meshes(context)
@@ -281,7 +281,11 @@ class MZ_OT_export_and_pack(bpy.types.Operator):
             self.report({"ERROR"}, "No target meshes found.")
             return {"CANCELLED"}
         jdir, sku = _resolve_job_dir_and_sku(context)
-        res = export_fbx_and_pack_zip(objs, jdir, sku)
+        try:
+            res = export_fbx_and_pack_zip(objs, jdir, sku)
+        except ValueError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         self.report(
             {"INFO"},
             f"Exported {sku}.fbx ({res['fbx_mb']} MB) & packed {sku}.zip ({res['zip_mb']} MB, {res['png_count']} PNGs)",

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import struct
 import tempfile
 import zipfile
@@ -409,15 +410,187 @@ def run_validator_v2(
     return report
 
 
+# File name endings that mean each map. Anything else falls back to the shader socket it feeds.
+MAP_ALIASES = {
+    "BaseColor": r"base[ _-]?colou?r|albedo|diffuse",
+    "Metalness": r"metalness|metallic",
+    "Roughness": r"roughness",
+    "Normal": r"normal|normal[ _-]?(?:opengl|gl)",
+    "Occlusion": r"(?:mixed[ _-]?|ambient[ _-]?)?occlusion|(?:mixed[ _-]?)?ao",
+    "Opacity": r"opacity",
+    "Emissive": r"emissive|emission",
+    "Height": r"height",
+}
+SOCKET_MAPS = {
+    "Base Color": "BaseColor",
+    "Metallic": "Metalness",
+    "Roughness": "Roughness",
+    "Normal": "Normal",
+    "Alpha": "Opacity",
+    "Emission Color": "Emissive",
+}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".bmp", ".webp"}
+
+
+def _split_map_name(stem: str) -> tuple[str, str | None]:
+    """'SKU_Mat_Base_Color' -> ('SKU_Mat', 'BaseColor'); the map is None when the ending is unknown."""
+    for map_name, alias in MAP_ALIASES.items():
+        m = re.search(rf"(?:^|[ _.-])(?:{alias})$", stem, re.IGNORECASE)
+        if m:
+            return stem[: m.start()], map_name
+    return stem, None
+
+
+def _image_nodes(tree) -> list:
+    nodes = []
+    for n in tree.nodes:
+        if n.type == "TEX_IMAGE" and n.image:
+            nodes.append(n)
+        elif n.type == "GROUP" and n.node_tree:
+            nodes.extend(_image_nodes(n.node_tree))
+    return nodes
+
+
+def _map_from_links(node) -> str | None:
+    """Map type from the single Principled BSDF input this image feeds, directly or through a Normal Map node."""
+    found = set()
+    for out in node.outputs:
+        for link in out.links:
+            target, sock = link.to_node, link.to_socket.name
+            if target.type == "NORMAL_MAP":
+                found.add("Normal")
+            elif target.type == "BSDF_PRINCIPLED":
+                # The image's own alpha wired to Alpha is not a separate opacity map
+                if out.name != "Alpha":
+                    found.add(SOCKET_MAPS.get(sock))
+    return found.pop() if len(found) == 1 else None
+
+
+def _material_images(mat: bpy.types.Material) -> dict[str, bpy.types.Image]:
+    images: dict[str, bpy.types.Image] = {}
+    if not mat.node_tree:
+        return images
+    for node in _image_nodes(mat.node_tree):
+        img = node.image
+        stem = Path(bpy.path.abspath(img.filepath)).stem if img.filepath else img.name
+        map_name = _split_map_name(stem)[1] or _map_from_links(node)
+        if map_name:
+            images.setdefault(map_name, img)
+    return images
+
+
+def _job_texture_files(job_dir: Path, sku: str, mat_names: list[str]) -> dict[tuple[str, str], Path]:
+    """Newest exported texture per (material, map) in the job folder, matched on [SKU_]Material_Map."""
+    def key(text: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", text.lower())
+
+    owners = {}
+    for name in mat_names:
+        owners[key(name)] = name
+        owners[key(sku + name)] = name
+    found: dict[tuple[str, str], Path] = {}
+    for p in job_dir.rglob("*"):
+        if p.suffix.lower() not in IMAGE_EXTS or {"reference", "atlasai_similar"} & {x.lower() for x in p.relative_to(job_dir).parts}:
+            continue
+        owner, map_name = _split_map_name(p.stem)
+        mat = owners.get(key(owner))
+        if mat and map_name:
+            old = found.get((mat, map_name))
+            if old is None or p.stat().st_mtime > old.stat().st_mtime:
+                found[(mat, map_name)] = p
+    return found
+
+
+def _save_image_as_png(img: bpy.types.Image, dest: Path) -> None:
+    """Write a copy of the image as PNG without changing the user's image."""
+    tmp = img.copy()
+    try:
+        tmp.filepath_raw = str(dest)
+        tmp.file_format = "PNG"
+        tmp.save()
+    finally:
+        bpy.data.images.remove(tmp)
+
+
+def _place_texture(src: Path, dest: Path, rename: bool) -> None:
+    """Put src at dest as PNG, renaming it when asked and copying or converting it otherwise."""
+    with src.open("rb") as f:
+        is_png = f.read(8) == b"\x89PNG\r\n\x1a\n"
+    if is_png and rename:
+        links = [i for i in bpy.data.images if i.filepath and Path(bpy.path.abspath(i.filepath)).resolve() == src.resolve()]
+        src.replace(dest)
+        for i in links:
+            i.filepath = str(dest)
+    elif is_png:
+        shutil.copy2(src, dest)
+    else:
+        img = bpy.data.images.load(str(src), check_existing=False)
+        try:
+            _save_image_as_png(img, dest)
+        finally:
+            bpy.data.images.remove(img)
+
+
+def collect_textures(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> list[Path]:
+    """Fill <SKU>/Textures with exactly named <SKU>_<Material>_<Map>.png files and return them.
+
+    Uses the image in the material first, then a matching export in the job folder. A file already in
+    Textures/ is only replaced by a newer one. Raises ValueError before writing if a required map is missing.
+    """
+    tex_dir = job_dir / sku / "Textures"
+    mats = {s.material.name: s.material for o in objs for s in o.material_slots if s.material}
+    if not mats:
+        raise ValueError("No materials on the target meshes.")
+    bad = [n for n in mats if re.search(r'[_<>:"/\\|?*]', n)]
+    if bad:
+        raise ValueError(f"Rename material(s) without '_' or symbols, so textures can be <SKU>_<Material>_<Map>.png: {', '.join(bad)}")
+
+    on_disk = _job_texture_files(job_dir, sku, list(mats))
+    plan: list[tuple[Path, Path | bpy.types.Image]] = []
+    missing = []
+    for name, mat in mats.items():
+        images = _material_images(mat)
+        for map_name in CORE_MAPS + OPTIONAL_MAPS:
+            dest = tex_dir / f"{sku}_{name}_{map_name}.png"
+            img = images.get(map_name)
+            src: Path | bpy.types.Image | None = on_disk.get((name, map_name))
+            if img:
+                if img.is_dirty:
+                    raise ValueError(f"Image '{img.name}' has unsaved changes. Save it first.")
+                path = Path(bpy.path.abspath(img.filepath)) if img.filepath else None
+                if path and path.is_file() and not img.packed_file:
+                    src = path
+                elif img.has_data or img.packed_file:
+                    src = img
+            if src is not None:
+                plan.append((dest, src))
+            elif map_name in CORE_MAPS:
+                missing.append(dest.name)
+    if missing:
+        raise ValueError(f"ZIP not made. Missing textures: {', '.join(missing)}")
+
+    tex_dir.mkdir(parents=True, exist_ok=True)
+    for dest, src in plan:
+        # Names on disk, because Windows treats .PNG and .png as the same file
+        exact = dest.name in {p.name for p in tex_dir.iterdir()}
+        if isinstance(src, Path):
+            if exact and src.stat().st_mtime <= dest.stat().st_mtime:
+                continue
+            # Rename a wrongly named file inside Textures/, unless another map or material also needs it
+            shared = sum(s == src for _, s in plan) > 1 or src.name in {d.name for d, _ in plan}
+            _place_texture(src, dest, rename=src.parent.resolve() == tex_dir.resolve() and not shared)
+        elif not exact:
+            _save_image_as_png(src, dest)
+    return [dest for dest, _ in plan]
+
+
 def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> dict:
     """Explicit user-triggered export of Maya-aligned <SKU>.fbx and packaging of <SKU>.zip."""
     if not objs:
         raise ValueError("No target meshes selected for export.")
 
     deliv_dir = job_dir / sku
-    tex_dir = deliv_dir / "Textures"
-    deliv_dir.mkdir(parents=True, exist_ok=True)
-    tex_dir.mkdir(parents=True, exist_ok=True)
+    textures = collect_textures(objs, job_dir, sku)
     fbx_path = deliv_dir / f"{sku}.fbx"
 
     old_sel = [o for o in bpy.context.selected_objects]
@@ -449,17 +622,15 @@ def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: st
             bpy.context.view_layer.objects.active = old_active
 
     zip_path = job_dir / f"{sku}.zip"
-    png_count = 0
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.write(fbx_path, arcname=f"{sku}/{sku}.fbx")
-        for p in sorted(tex_dir.glob("*.png")):
+        for p in sorted(textures):
             zf.write(p, arcname=f"{sku}/Textures/{p.name}")
-            png_count += 1
 
     return {
         "fbx_path": str(fbx_path),
         "fbx_mb": round(fbx_path.stat().st_size / (1024 * 1024), 2),
         "zip_path": str(zip_path),
         "zip_mb": round(zip_path.stat().st_size / (1024 * 1024), 2),
-        "png_count": png_count,
+        "png_count": len(textures),
     }

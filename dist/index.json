@@ -7,7 +7,7 @@
       "id": "metaztechkit",
       "name": "MetaZtech Kit",
       "tagline": "MetaZtech alignment, guides, QA captures, validator & ZIP pack",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "type": "add-on",
       "maintainer": "MadSrei",
       "license": [
@@ -23,9 +23,9 @@
         "Import-Export",
         "UV"
       ],
-      "archive_url": "./metaztechkit-1.0.2.zip",
-      "archive_size": 22290,
-      "archive_hash": "sha256:0bf588d9c6eb42e1abec17674b8ee02332e8a56deae71b883e419a1b40358169"
+      "archive_url": "./metaztechkit-1.0.3.zip",
+      "archive_size": 25617,
+      "archive_hash": "sha256:bac15f82fc2d00746f704a90d72b55cba5f96e7a7c962b4fc429326704167065"
     }
   ]
 }

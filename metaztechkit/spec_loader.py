@@ -13,7 +13,7 @@ def find_job_spec_for_context(context: bpy.types.Context | None = None) -> Path 
     1. Explicit Job Folder in scene.mz_kit.job_dir
     2. Current .blend folder or its parent
     3. Default Jobs root using typed SKU code
-    4. Default Jobs root using active/selected/first non-guide mesh name (e.g. MAYA00162835)
+    4. Default Jobs root using active/selected/first non-guide mesh name
     """
     candidates: list[Path] = []
 
@@ -31,7 +31,7 @@ def find_job_spec_for_context(context: bpy.types.Context | None = None) -> Path 
         candidates.append(base / "job_spec.json")
         candidates.append(base.parent / "job_spec.json")
 
-    # Auto-detect from active or scene mesh name (e.g. MAYA00162835)
+    # Auto-detect from active or scene mesh name
     mesh_names: list[str] = []
     if context and context.active_object and context.active_object.type == "MESH":
         mesh_names.append(context.active_object.name)
