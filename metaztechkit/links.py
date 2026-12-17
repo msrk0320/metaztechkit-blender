@@ -266,6 +266,13 @@ def newest_spp(folder: Path, sku: str) -> Path | None:
     return max(spps, key=lambda p: p.stat().st_mtime) if spps else None
 
 
+def new_spp(folder: Path, sku: str) -> Path:
+    """Where a new Painter project is saved; Workbench looks for it there."""
+    d = folder / "Substance Saves"
+    d.mkdir(exist_ok=True)
+    return d / f"{sku}.spp"
+
+
 def blendermcp_module():
     """The enabled "MCP for Blender" add-on's module, whatever file name it was installed under."""
     import sys

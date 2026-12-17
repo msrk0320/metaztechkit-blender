@@ -10,6 +10,7 @@ from metaztechkit import links
 job = Path(tempfile.mkdtemp())
 assert links.newest_spp(job, "MAYA1") is None, "no Substance Saves folder yet"
 saves = job / "Substance Saves"
+assert links.new_spp(job, "MAYA1") == saves / "MAYA1.spp" and saves.is_dir()
 (saves / "_backup").mkdir(parents=True)
 
 

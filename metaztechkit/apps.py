@@ -249,7 +249,7 @@ class MZ_OT_open_painter(_JobOp, bpy.types.Operator):
     bl_idname = "mz.open_painter"
     bl_label = "Painter"
     bl_description = ("Open this job's Painter. First time (no .spp yet): starts Painter and sends the mesh as a "
-                      "new 4K project, saved as <SKU>.spp")
+                      "new 4K project, saved as Substance Saves\\<SKU>.spp")
 
     def execute(self, context):
         try:
@@ -266,7 +266,7 @@ class MZ_OT_open_painter(_JobOp, bpy.types.Operator):
             mesh = None if spp else _painter_mesh(context, folder, sku)
             links.start_painter(sku, os.path.expandvars(_prefs().painter_exe), str(spp) if spp else None)
             if mesh:
-                _send_when_up(sku, mesh, str(folder / f"{sku}.spp"), size)
+                _send_when_up(sku, mesh, str(links.new_spp(folder, sku)), size)
             self.report({"INFO"}, f"Starting Painter for {sku}…")
         except Exception as e:  # noqa: BLE001
             return self.fail(e)
@@ -281,11 +281,11 @@ class MZ_OT_send_to_painter(_JobOp, bpy.types.Operator):
     def execute(self, context):
         try:
             folder, sku, _ = _job(context)
-            spp = folder / f"{sku}.spp"
             old = links.newest_spp(folder, sku)
             if old:
                 raise RuntimeError(f"{old.name} already exists. Use Painter to open it, or Update Painter for a new mesh")
             mesh = _painter_mesh(context, folder, sku)
+            spp = links.new_spp(folder, sku)
             size = int(_prefs().texture_size)
             if links.painter_running(sku):
                 port = links.read_session(sku)["painter_link_port"]
