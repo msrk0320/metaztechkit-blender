@@ -57,6 +57,9 @@ assert nodes["MZ_BaseColor"].filepath.endswith(".jpg"), "the newest file wins"
 assert nodes["MZ_BaseColor"].colorspace_settings.name == "sRGB"
 assert all(i.colorspace_settings.name == "Non-Color" for k, i in nodes.items() if k != "MZ_BaseColor")
 links = {(l.from_node.name, l.to_socket.name) for l in mat.node_tree.links}
-assert {("MZ_BaseColor", "Base Color"), ("MZ_Roughness", "Roughness"), ("MZ_Metalness", "Metallic"),
-        ("MZ_Normal", "Color"), ("MZ_NormalMap", "Normal")} <= links
+assert {("MZ_BaseColor", "A"), ("MZ_Occlusion", "B"), ("MZ_AOMultiply", "Base Color"), ("MZ_Roughness", "Roughness"),
+        ("MZ_Metalness", "Metallic"), ("MZ_Normal", "Color"), ("MZ_NormalMap", "Normal")} <= links
+mix = mat.node_tree.nodes["MZ_AOMultiply"]
+assert (mix.data_type, mix.blend_type, mix.clamp_factor) == ("RGBA", "MULTIPLY", True)
+assert mix.inputs["Factor"].default_value == 0.5
 print("ALL FOLDER TESTS PASSED")
