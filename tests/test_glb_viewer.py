@@ -105,7 +105,11 @@ bpy.ops.mz.export_glb(preview=True)
 assert len(opened) == 1, "an open page reloads itself, no second tab"
 assert json.loads(get(url + "state")) != state, "the page sees the new export"
 bpy.ops.mz.preview_glb()
-assert len(opened) == 2
+assert len(opened) == 1, "no second tab within OPEN_GAP"
+links.glb_viewer.opened -= links.OPEN_GAP + 1
+links.glb_viewer.seen -= 6
+bpy.ops.mz.preview_glb()
+assert len(opened) == 2, "Preview opens the page again once the tab was closed"
 
 def fails(address, code, text=b""):
     try:
