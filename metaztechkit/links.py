@@ -12,15 +12,18 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BLENDER_PORTS = range(9876, 9950)
 LINK_PORTS = range(27290, 27390)     # MetaZtech Link in Painter (never MadPlugin's 27190 or sp_bridge's 27182)
 BRIDGE_PORTS = range(27390, 27490)   # SP-MCP sp_bridge in Painter, for Claude
 MCP_PORTS = range(27490, 27590)      # substance-painter-mcp bridge, when that plugin is installed too
+VIEWER_PORTS = range(27590, 27690)   # GLB viewer page, served by Blender
 CREATE_NO_WINDOW = 0x08000000
 PLUGIN_NAME = "metaztech_link.py"
 
@@ -209,6 +212,98 @@ def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
     p = subprocess.Popen(args, env=env, cwd=str(Path(exe).parent), close_fds=True)
     write_session(sku, painter_pid=p.pid, painter_started=time.strftime("%Y-%m-%dT%H:%M:%S"))
     return p.pid
+
+
+# ---------- GLB viewer ----------
+
+class _ViewerServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False  # on Windows it would let two Blenders share one port
+
+
+class GlbViewer:
+    """Serves viewer.html and one job's GLBs to this PC only. The page asks /state for changes and reloads itself."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.folder, self.sku = None, ""
+        self.seen = 0.0  # when a page last asked for /state
+        self.server = None
+
+    @property
+    def port(self) -> int | None:
+        return self.server.server_port if self.server else None
+
+    def show(self, folder: Path, sku: str) -> str:
+        """Serve this job's GLBs, starting the server the first time. Returns the page's address."""
+        self.folder, self.sku = Path(folder), sku
+        if not self.server:
+            self.server = self._listen()
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.port}/"
+
+    def _listen(self):
+        for p in VIEWER_PORTS:
+            if port_free(p):
+                try:
+                    return _ViewerServer(("127.0.0.1", p), self._handler())
+                except OSError:  # another Blender took it in between
+                    continue
+        raise RuntimeError(f"No free port between {VIEWER_PORTS.start} and {VIEWER_PORTS.stop - 1}")
+
+    def stop(self) -> None:
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+    def page_open(self) -> bool:
+        return time.monotonic() - self.seen < 3
+
+    def files(self) -> dict[str, Path]:
+        paths = {k: self.folder / f"{self.sku}_{k}.glb" for k in ("HP", "LP")}
+        return {k: p for k, p in paths.items() if p.is_file()}
+
+    def answer(self, path: str) -> tuple[str, bytes] | None:
+        """(content type, body) of a page address, None when there is no such page."""
+        if path == "/":
+            return "text/html; charset=utf-8", Path(__file__).with_name("viewer.html").read_bytes()
+        with self.lock:
+            files = self.files()
+            if path == "/state":
+                self.seen = time.monotonic()
+                state = {k: {"name": p.name, "stamp": str(p.stat().st_mtime_ns)} for k, p in files.items()}
+                return "application/json", json.dumps({"sku": self.sku, "files": state}).encode()
+            glb = files.get(path.removeprefix("/").removesuffix(".glb"))
+            return ("model/gltf-binary", glb.read_bytes()) if glb else None
+
+    def _handler(viewer):  # noqa: N805 - self is the request handler below
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                # Only this address: a web page whose name points at 127.0.0.1 must not read the job's files
+                ours = self.headers.get("Host") == f"127.0.0.1:{viewer.port}"
+                found = viewer.answer(self.path.split("?")[0]) if ours else None
+                if not found:
+                    self.send_error(404)
+                    return
+                kind, body = found
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except ConnectionError:  # the page was closed or reloaded meanwhile
+                    pass
+
+            def log_message(self, *_args):
+                pass
+
+        return Handler
+
+
+glb_viewer = GlbViewer()
 
 
 # ---------- PureRef ----------

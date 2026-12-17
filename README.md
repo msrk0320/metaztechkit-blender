@@ -12,6 +12,15 @@ Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA ca
 | Top | **Job folder** |
 | Sidebar (MetaZtech > 6) | **Send to Painter**, **Update Painter** (reload the mesh, paint kept), **Bake in Painter**, **Load Textures** (export with the `MetaExp 4 5 19` preset into `<SKU>\Textures` and connect them), **Load from Textures folder** (connect what is already there, without Painter) |
 
+## GLB Viewer (its own sidebar tab)
+
+- **Export & Preview** writes `<SKU>\<SKU>_HP.glb` (up to 4K textures) and `<SKU>_LP.glb` (same mesh, 2K textures), then opens them in the browser with the lighting of the CMS's 3JS tab. It exports the selected meshes, or the whole product when nothing is selected.
+- **Preview** opens the GLBs that are already there.
+- The page reloads by itself after every export, switches between HP and LP, and says when AO won't show.
+- Each Blender serves its own page on its own port (27590 and up), to this PC only.
+
+`metaztechkit/viewer.html` is built from three.js, three-stdlib (both MIT) and Google model-viewer's `neutral.hdr` (Apache-2.0).
+
 Each Blender moves the BlenderMCP server to its own free port (9876 and up) and gives the Painter it starts its own
 ports, so several jobs can run side by side. The ports and pids are kept in `%LOCALAPPDATA%\MetaZtech\sessions\<SKU>.json`,
 which Workbench's **Close job** uses. Painter needs the `metaztech_link.py` plugin, which the add-on copies into

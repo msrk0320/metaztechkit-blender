@@ -9,6 +9,7 @@ import queue
 import subprocess
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 import bpy
@@ -16,9 +17,9 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 
 from . import links, setup
-from .alignment import all_meshes, to_object_mode
+from .alignment import all_meshes, get_target_meshes, to_object_mode
 from .spec_loader import current_job
-from .validator import _only_selected
+from .validator import MAX_HP_GLB_MB, MAX_LP_GLB_MB, _only_selected, export_glbs
 
 PIE = "MZ_MT_pie"
 SIZES = [("11", "2K", "2048 px"), ("12", "4K", "4096 px")]
@@ -482,6 +483,57 @@ class MZ_OT_load_textures_folder(_JobOp, bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _show_glbs(folder: Path, sku: str, reuse: bool) -> None:
+    """Open the viewer page. With reuse, an open page is left to reload itself."""
+    url = links.glb_viewer.show(folder / sku, sku)
+    if not links.glb_viewer.files():
+        raise RuntimeError(f"No {sku}_HP.glb yet. Use Export & Preview first")
+    links.write_session(sku, viewer_port=links.glb_viewer.port)
+    if not (reuse and links.glb_viewer.page_open()):
+        webbrowser.open(url)
+
+
+class MZ_OT_export_glb(_JobOp, bpy.types.Operator):
+    bl_idname = "mz.export_glb"
+    bl_label = "Export GLB (HP + LP)"
+    bl_description = ("Export the selected meshes, or the whole product, as <SKU>\\<SKU>_HP.glb (up to 4K textures) and "
+                      "<SKU>_LP.glb (2K textures)")
+
+    preview: BoolProperty(name="Preview", default=False, options={"SKIP_SAVE"})
+
+    def execute(self, context):
+        try:
+            folder, sku, _ = _job(context)
+            to_object_mode(context)
+            objs = get_target_meshes(context)
+            if not objs:
+                raise RuntimeError("No target meshes found")
+            hp, lp = export_glbs(objs, folder, sku, links.glb_viewer.lock)
+            if self.preview:
+                _show_glbs(folder, sku, reuse=True)
+            big = hp > MAX_HP_GLB_MB or lp > MAX_LP_GLB_MB
+            self.report({"WARNING" if big else "INFO"},
+                        f"Exported {len(objs)} mesh(es): HP {hp:.1f} MB (max {MAX_HP_GLB_MB:.0f}), "
+                        f"LP {lp:.1f} MB (max {MAX_LP_GLB_MB:.0f})")
+        except Exception as e:  # noqa: BLE001
+            return self.fail(e)
+        return {"FINISHED"}
+
+
+class MZ_OT_preview_glb(_JobOp, bpy.types.Operator):
+    bl_idname = "mz.preview_glb"
+    bl_label = "Preview"
+    bl_description = "Open the job's exported GLBs in the browser, lit like the CMS's 3JS tab"
+
+    def execute(self, context):
+        try:
+            folder, sku, _ = _job(context)
+            _show_glbs(folder, sku, reuse=False)
+        except Exception as e:  # noqa: BLE001
+            return self.fail(e)
+        return {"FINISHED"}
+
+
 class MZ_OT_open_claude(_JobOp, bpy.types.Operator):
     bl_idname = "mz.open_claude"
     bl_label = "Claude Code"
@@ -645,6 +697,7 @@ class MZ_PT_apps(bpy.types.Panel):
         col.operator("mz.bake_in_painter", icon="RENDER_STILL")
         col.operator("mz.load_textures", icon="TEXTURE")
         col.operator("mz.load_textures_folder", icon="FILE_IMAGE")
+        layout.operator("mz.export_glb", icon="EXPORT")
         box = layout.box()
         if _state["blender_port"]:
             box.label(text=f"This Blender: port {_state['blender_port']}", icon="LINKED")
@@ -654,8 +707,28 @@ class MZ_PT_apps(bpy.types.Panel):
         layout.operator("mz.setup_mcp", icon="TOOL_SETTINGS")
 
 
+class MZ_PT_glb_viewer(bpy.types.Panel):
+    bl_label = "GLB Viewer"
+    bl_idname = "MZ_PT_glb_viewer"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "GLB Viewer"
+
+    def draw(self, context):
+        layout = self.layout
+        col = layout.column(align=True)
+        col.operator("mz.export_glb", text="Export & Preview", icon="FILE_REFRESH").preview = True
+        col.operator("mz.preview_glb", icon="HIDE_OFF")
+        if not bpy.data.filepath:
+            layout.label(text="Save the .blend first", icon="ERROR")
+        elif links.glb_viewer.port:
+            layout.label(text=f"Viewer: port {links.glb_viewer.port}", icon="LINKED")
+
+
 CLASSES = (MZKitPreferences, MZ_OT_open_painter, MZ_OT_send_to_painter, MZ_OT_update_painter, MZ_OT_bake_in_painter,
-           MZ_OT_load_textures, MZ_OT_load_textures_folder, MZ_OT_open_claude, MZ_OT_setup_mcp, MZ_OT_open_pureref, MZ_OT_open_job_folder, MZ_MT_pie, MZ_PT_apps)
+           MZ_OT_load_textures, MZ_OT_load_textures_folder, MZ_OT_export_glb,
+           MZ_OT_preview_glb, MZ_OT_open_claude, MZ_OT_setup_mcp, MZ_OT_open_pureref, MZ_OT_open_job_folder, MZ_MT_pie, MZ_PT_apps,
+           MZ_PT_glb_viewer)
 
 
 def register():
@@ -677,6 +750,7 @@ def register():
 
 
 def unregister():
+    links.glb_viewer.stop()
     for km, kmi in _keymaps:
         km.keymap_items.remove(kmi)
     _keymaps.clear()
