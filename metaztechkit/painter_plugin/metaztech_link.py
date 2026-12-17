@@ -253,7 +253,8 @@ def _export(data):
     folder, preset = data["folder"], data.get("preset") or ""
     url = _preset_url(preset)
     if not url:
-        return "Export preset '%s' not found in Painter's shelf." % preset
+        return ("Export preset '%s' not found in Painter's shelf. Put '%s.spexp' in Documents\\Adobe\\"
+                "Adobe Substance 3D Painter\\assets\\export-presets and restart Painter." % (preset, preset))
     os.makedirs(folder, exist_ok=True)
     config = {
         "exportShaderParams": False,
