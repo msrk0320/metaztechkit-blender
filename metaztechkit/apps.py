@@ -173,21 +173,54 @@ def _assign_blender_port():
         _state["port_note"] = "" if srv.running else "BlenderMCP did not start"
     except Exception as e:  # noqa: BLE001
         _state["port_note"] = f"BlenderMCP port: {e}"
-    if bpy.data.filepath:
-        try:
-            _note_blender(current_job(bpy.context)[1].upper())
-        except Exception:  # noqa: BLE001 - the session file is refreshed on the next action
-            pass
+    _note_open_file()
+    for w in bpy.context.window_manager.windows:
+        for area in w.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
     return None
+
+
+def _note_open_file():
+    """Write this Blender (pid, port, .blend) to the job's session file, for Workbench's Close job."""
+    if not bpy.data.filepath:
+        return
+    try:
+        _note_blender(current_job(bpy.context)[1].upper())
+    except Exception:  # noqa: BLE001 - refreshed on the next action
+        pass
+
+
+def _watch_requests():
+    """Workbench's Close job asks this Blender to save through <SKU>.request; the answer goes to <SKU>.answer."""
+    if not bpy.data.filepath:
+        return 1.0
+    try:
+        sku = current_job(bpy.context)[1].upper()
+        req = links.sessions_dir() / f"{sku}.request"
+        if not req.is_file():
+            return 1.0
+        data = links.json.loads(req.read_text(encoding="utf-8") or "{}")
+        req.unlink()
+        if int(data.get("pid") or 0) != os.getpid():
+            return 1.0
+        error = ""
+        if data.get("cmd") == "save":
+            try:
+                if bpy.data.is_dirty:
+                    bpy.ops.wm.save_mainfile()
+            except Exception as e:  # noqa: BLE001
+                error = str(e) or "save failed"
+        ans = links.sessions_dir() / f"{sku}.answer"
+        ans.write_text(links.json.dumps({"id": data.get("id"), "ok": not error, "error": error}), encoding="utf-8")
+    except Exception:  # noqa: BLE001 - never let the timer die
+        pass
+    return 1.0
 
 
 @persistent
 def _on_load(_path):
-    if bpy.data.filepath and _state["blender_port"]:
-        try:
-            _note_blender(current_job(bpy.context)[1].upper())
-        except Exception:  # noqa: BLE001
-            pass
+    _note_open_file()
 
 
 # ---------- operators ----------
@@ -527,7 +560,9 @@ def register():
     bpy.app.timers.register(_drain, persistent=True)
     if not bpy.app.background:
         # after the other add-ons, so BlenderMCP has started its server on the shared default port
-        bpy.app.timers.register(_assign_blender_port, first_interval=3.0)
+        # persistent: opening a .blend at startup drops the other timers before they run
+        bpy.app.timers.register(_assign_blender_port, first_interval=3.0, persistent=True)
+        bpy.app.timers.register(_watch_requests, first_interval=2.0, persistent=True)
 
 
 def unregister():
@@ -536,7 +571,7 @@ def unregister():
     _keymaps.clear()
     if _on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load)
-    for fn in (_drain, _assign_blender_port):
+    for fn in (_drain, _assign_blender_port, _watch_requests):
         if bpy.app.timers.is_registered(fn):
             bpy.app.timers.unregister(fn)
     for cls in reversed(CLASSES):
