@@ -30,6 +30,7 @@ BAKERS = (("Normal", "Normal"), ("WorldSpaceNormal", "World Space Normal"), ("ID
 MAPS = {"BaseColor": ("Base Color", "sRGB"), "Roughness": ("Roughness", "Non-Color"),
         "Metalness": ("Metallic", "Non-Color"), "Normal": ("Normal", "Non-Color"),
         "Occlusion": (None, "Non-Color")}
+IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff"}
 NODE_PREFIX = "MZ_"
 
 _state = {"blender_port": None, "port_note": ""}
@@ -428,6 +429,33 @@ class MZ_OT_load_textures(_JobOp, bpy.types.Operator):
         return {"FINISHED"}
 
 
+class MZ_OT_load_textures_folder(_JobOp, bpy.types.Operator):
+    bl_idname = "mz.load_textures_folder"
+    bl_label = "Load from Textures folder"
+    bl_description = ("Connect the textures already in <SKU>\\Textures to the materials here, without Painter "
+                      "(again: reloads them)")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        try:
+            folder, sku, _ = _job(context)
+            src = folder / sku / "Textures"
+            # oldest first, so when a map is there as .png and .jpg the newest one is used
+            files = sorted((f for f in src.glob("*") if f.suffix.lower() in IMAGE_TYPES),
+                           key=lambda f: f.stat().st_mtime)
+            if not files:
+                raise RuntimeError(f"No textures in {src}")
+            linked, missing = _hook_textures([str(f) for f in files], sku)
+            if missing:
+                self.report({"WARNING"}, f"Loaded {linked} maps; no textures named {sku}_<Material>_<Map> for: "
+                                         f"{', '.join(missing[:4])}")
+            else:
+                self.report({"INFO"}, f"Loaded {linked} maps from {src}")
+        except Exception as e:  # noqa: BLE001
+            return self.fail(e)
+        return {"FINISHED"}
+
+
 class MZ_OT_open_claude(_JobOp, bpy.types.Operator):
     bl_idname = "mz.open_claude"
     bl_label = "Claude Code"
@@ -447,16 +475,18 @@ class MZ_OT_open_claude(_JobOp, bpy.types.Operator):
             claude = links.find_exe(p.claude_exe, "claude.exe", "claude")
             if not claude:
                 raise RuntimeError("Claude Code not found; set its path in MetaZtech Kit preferences")
-            wt = links.find_wt()
-            if not wt:
-                raise RuntimeError("Windows Terminal not found; install it from the Microsoft Store")
             uvx = links.find_exe(p.uvx_exe, "uvx.exe", "uvx")
             sp_dir = Path(bpy.path.abspath(p.sp_mcp_dir))
             ports = links.painter_ports(sku)
             cfg = links.claude_mcp_config(sku, _state["blender_port"] if uvx else None, ports["painter_bridge_port"],
                                           uvx, str(sp_dir / ".venv" / "Scripts" / "python.exe"),
                                           str(sp_dir / "server" / "sp_mcp.py"))
-            subprocess.Popen(links.wt_args(str(blend_dir), title, links.claude_launcher(sku, claude, cfg), wt), close_fds=True)
+            launcher = links.claude_launcher(sku, claude, cfg)
+            wt = links.find_wt()
+            if wt and not links.terminal_runs_as_admin():
+                subprocess.Popen(links.wt_args(str(blend_dir), title, launcher, wt), close_fds=True)
+            else:
+                subprocess.Popen(links.console_args(launcher), cwd=str(blend_dir), close_fds=True)
             links.write_session(sku, claude_title=title, claude_mcp=str(cfg))
             note = f" (Blender port {_state['blender_port']})" if _state["blender_port"] else f" ({_state['port_note']})"
             self.report({"INFO"}, f"Opening Claude Code in {blend_dir.name}{note}")
@@ -588,6 +618,7 @@ class MZ_PT_apps(bpy.types.Panel):
         col.operator("mz.update_painter", icon="FILE_REFRESH")
         col.operator("mz.bake_in_painter", icon="RENDER_STILL")
         col.operator("mz.load_textures", icon="TEXTURE")
+        col.operator("mz.load_textures_folder", icon="FILE_IMAGE")
         box = layout.box()
         if _state["blender_port"]:
             box.label(text=f"This Blender: port {_state['blender_port']}", icon="LINKED")
@@ -598,7 +629,7 @@ class MZ_PT_apps(bpy.types.Panel):
 
 
 CLASSES = (MZKitPreferences, MZ_OT_open_painter, MZ_OT_send_to_painter, MZ_OT_update_painter, MZ_OT_bake_in_painter,
-           MZ_OT_load_textures, MZ_OT_open_claude, MZ_OT_setup_mcp, MZ_OT_open_pureref, MZ_OT_open_job_folder, MZ_MT_pie, MZ_PT_apps)
+           MZ_OT_load_textures, MZ_OT_load_textures_folder, MZ_OT_open_claude, MZ_OT_setup_mcp, MZ_OT_open_pureref, MZ_OT_open_job_folder, MZ_MT_pie, MZ_PT_apps)
 
 
 def register():

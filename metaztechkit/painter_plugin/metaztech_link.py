@@ -53,8 +53,12 @@ def _port():
 
 
 def _message(text, error=False):
-    box = QtWidgets.QMessageBox.warning if error else QtWidgets.QMessageBox.information
-    box(ui.get_main_window(), TITLE, text)
+    """A message that doesn't wait for OK: a waiting one inside a Painter event keeps Painter busy until it is closed."""
+    icon = QtWidgets.QMessageBox.Warning if error else QtWidgets.QMessageBox.Information
+    box = QtWidgets.QMessageBox(icon, TITLE, text, QtWidgets.QMessageBox.Ok, ui.get_main_window())
+    box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+    box.setModal(False)
+    box.show()
 
 
 def _show_window():

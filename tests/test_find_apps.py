@@ -29,6 +29,15 @@ args = links.wt_args("F:\\job", "t", cmd, wt)
 assert args[0] == wt and args[-2:] == ["F:\\job", str(cmd)]
 assert f'"C:\\a b\\claude.exe" --mcp-config "{td / "c.json"}" --strict-mcp-config' in cmd.read_text(encoding="utf-8")
 
+# a Terminal that runs as administrator is noticed
+assert not links.terminal_runs_as_admin()
+conf = td / "Local" / "Packages" / "Microsoft.WindowsTerminal_x" / "LocalState" / "settings.json"
+touch(conf)
+conf.write_text('{"profiles": {"defaults": {"elevate": false}}} // comment')
+assert not links.terminal_runs_as_admin()
+conf.write_text('{"profiles": {"defaults": {"elevate": true}}} // comment')
+assert links.terminal_runs_as_admin()
+
 # the Painter in preferences wins; a wrong path falls back to Program Files
 os.environ["ProgramFiles"] = str(td / "PF")
 painter = touch(td / "PF" / "Adobe" / "Adobe Substance 3D Painter" / "Adobe Substance 3D Painter.exe")

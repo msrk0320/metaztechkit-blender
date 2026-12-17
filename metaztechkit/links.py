@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -267,9 +268,27 @@ def claude_launcher(sku: str, claude: str, mcp_config: Path) -> Path:
     """
     esc = lambda t: str(t).replace("%", "%%")
     p = sessions_dir() / f"{sku}.claude.cmd"
-    p.write_text(f'@chcp 65001 >nul\n@"{esc(claude)}" --mcp-config "{esc(mcp_config)}" --strict-mcp-config\n',
+    p.write_text(f'@chcp 65001 >nul\n@title {esc(claude_title(sku))}\n@"{esc(claude)}" --mcp-config "{esc(mcp_config)}" --strict-mcp-config\n',
                  encoding="utf-8", newline="\r\n")
     return p
+
+
+def terminal_runs_as_admin() -> bool:
+    """True when a Windows Terminal profile (or its defaults) has "Run this profile as Administrator" on."""
+    base = Path(os.environ.get("LOCALAPPDATA", ""))
+    for f in (*base.glob(r"Packages/Microsoft.WindowsTerminal*/LocalState/settings.json"),
+              base / "Microsoft" / "Windows Terminal" / "settings.json"):
+        try:
+            if re.search(r'"elevate"\s*:\s*true', f.read_text(encoding="utf-8")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def console_args(launcher: Path) -> list[str]:
+    """A plain console window with normal rights: Close job can't see or close a Claude that runs as administrator."""
+    return ["conhost.exe", "cmd.exe", "/c", str(launcher)]
 
 
 def wt_args(folder: str, title: str, launcher: Path, wt: str = "wt.exe") -> list[str]:
