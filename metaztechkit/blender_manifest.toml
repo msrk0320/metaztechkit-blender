@@ -10,7 +10,7 @@ license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Object", "Mesh", "Import-Export", "UV"]
 
 [permissions]
-files = "Job files, captures, FBX, ZIP and the Painter link plugin"
+files = "Job files, captures, FBX, ZIP, Painter link plugin and preset"
 network = "Talk to this job's Painter and Claude on this PC"
 
 [build]

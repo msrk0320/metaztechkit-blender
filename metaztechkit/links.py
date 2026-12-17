@@ -151,7 +151,22 @@ def install_painter_plugin() -> Path:
     if not dest.is_file() or dest.read_bytes() != src.read_bytes():
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
+    install_export_presets()
     return dest
+
+
+def install_export_presets() -> list[Path]:
+    """Copy the bundled export presets (MetaExp) into Painter's assets\\export-presets when missing.
+    A preset already there is never replaced, so a PC's own edits stay."""
+    folder = painter_python_dir().parent / "assets" / "export-presets"
+    copied = []
+    for src in sorted(Path(__file__).with_name("painter_plugin").glob("*.spexp")):
+        dest = folder / src.name
+        if not dest.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+            copied.append(dest)
+    return copied
 
 
 def painter_ports(sku: str) -> dict:
