@@ -26,7 +26,7 @@ SIZES = [("11", "2K", "2048 px"), ("12", "4K", "4096 px")]
 BAKERS = (("Normal", "Normal"), ("WorldSpaceNormal", "World Space Normal"), ("ID", "ID"),
           ("AO", "Ambient Occlusion"), ("Curvature", "Curvature"), ("Position", "Position"),
           ("Thickness", "Thickness"))
-# Export preset map name -> (Principled BSDF input, colour space). AO goes to the glTF Material Output node instead.
+# Export preset map name -> (Principled BSDF input, colour space). AO is multiplied into Base Color (_mix_occlusion).
 MAPS = {"BaseColor": ("Base Color", "sRGB"), "Roughness": ("Roughness", "Non-Color"),
         "Metalness": ("Metallic", "Non-Color"), "Normal": ("Normal", "Non-Color"),
         "Occlusion": (None, "Non-Color")}
@@ -357,37 +357,29 @@ class MZ_OT_bake_in_painter(_JobOp, bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _gltf_output_group() -> bpy.types.NodeTree:
-    """The "glTF Material Output" node group, whose Occlusion input the glTF exporter writes as the AO texture."""
-    try:
-        from io_scene_gltf2.blender.com.material_helpers import create_settings_group, get_gltf_node_name
-        name = get_gltf_node_name()
-    except ImportError:
-        create_settings_group, name = None, "glTF Material Output"
-    group = bpy.data.node_groups.get(name)
-    if group is None:
-        if create_settings_group:
-            group = create_settings_group(name)
-        else:
-            group = bpy.data.node_groups.new(name, "ShaderNodeTree")
-            group.interface.new_socket("Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
-            group.nodes.new("NodeGroupInput")
-            group.nodes.new("NodeGroupOutput")
-    return group
-
-
-def _link_occlusion(nt, img_node, bsdf) -> None:
-    """AO image -> Separate Color (red) -> glTF Material Output's Occlusion, so the GLB carries the AO map."""
-    sep = nt.nodes.get(NODE_PREFIX + "OcclusionR") or nt.nodes.new("ShaderNodeSeparateColor")
-    sep.name = sep.label = NODE_PREFIX + "OcclusionR"
-    sep.location = (bsdf.location.x - 250, img_node.location.y)
-    out = nt.nodes.get(NODE_PREFIX + "glTF") or nt.nodes.new("ShaderNodeGroup")
-    out.name = NODE_PREFIX + "glTF"
-    out.node_tree = _gltf_output_group()
-    out.label = out.node_tree.name
-    out.location = (bsdf.location.x + 300, bsdf.location.y - 300)
-    nt.links.new(img_node.outputs["Color"], sep.inputs["Color"])
-    nt.links.new(sep.outputs["Red"], out.inputs["Occlusion"])
+def _mix_occlusion(nt, ao_node, base_node, bsdf) -> None:
+    """AO and BaseColor into a Mix Color set to Multiply (Factor 0.5, Clamp Factor), its Result into Base Color:
+    the artists' own AO setup. Replaces the older glTF Material Output wiring."""
+    for old in (NODE_PREFIX + "glTF", NODE_PREFIX + "OcclusionR"):
+        n = nt.nodes.get(old)
+        if n:
+            nt.nodes.remove(n)
+    mix = nt.nodes.get(NODE_PREFIX + "AOMultiply") or nt.nodes.new("ShaderNodeMix")
+    mix.name = NODE_PREFIX + "AOMultiply"
+    mix.label = "Multiply"
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    mix.clamp_factor = True
+    mix.clamp_result = False
+    mix.inputs["Factor"].default_value = 0.5
+    mix.location = (bsdf.location.x - 250, base_node.location.y)
+    a = next(i for i in mix.inputs if i.identifier == "A_Color")
+    b = next(i for i in mix.inputs if i.identifier == "B_Color")
+    result = next(o for o in mix.outputs if o.identifier == "Result_Color")
+    # BaseColor in A: the glTF exporter takes A as the GLB's base colour texture
+    nt.links.new(base_node.outputs["Color"], a)
+    nt.links.new(ao_node.outputs["Color"], b)
+    nt.links.new(result, bsdf.inputs["Base Color"])
 
 
 def _hook_textures(files: list[str], project: str) -> tuple[int, list[str]]:
@@ -426,9 +418,9 @@ def _hook_textures(files: list[str], project: str) -> tuple[int, list[str]]:
                 nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
             elif socket:
                 nt.links.new(node.outputs["Color"], bsdf.inputs[socket])
-            elif kind == "Occlusion":
-                _link_occlusion(nt, node, bsdf)
             linked += 1
+        if "Occlusion" in maps and "BaseColor" in maps:
+            _mix_occlusion(nt, nt.nodes[NODE_PREFIX + "Occlusion"], nt.nodes[NODE_PREFIX + "BaseColor"], bsdf)
     return linked, missing
 
 
