@@ -15,7 +15,7 @@ import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 
-from . import links
+from . import links, setup
 from .alignment import all_meshes, to_object_mode
 from .spec_loader import current_job
 from .validator import _only_selected
@@ -59,6 +59,7 @@ class MZKitPreferences(bpy.types.AddonPreferences):
                      "texture_size"):
             col.prop(self, name)
         col.label(text="Pie menu: Shift+Q in the 3D View (change it under Keymap > 3D View > Call Menu Pie).")
+        col.operator("mz.setup_mcp", icon="TOOL_SETTINGS")
 
 
 # ---------- helpers ----------
@@ -495,6 +496,49 @@ class MZ_OT_open_job_folder(_JobOp, bpy.types.Operator):
         return {"FINISHED"}
 
 
+class MZ_OT_setup_mcp(bpy.types.Operator):
+    bl_idname = "mz.setup_mcp"
+    bl_label = "Set up MCP"
+    bl_description = ("Check what Claude Code needs to drive Blender and Painter on this PC (uv, Blender MCP "
+                      "add-on, SP-MCP and its Painter plugin) and install what is missing")
+
+    _found: dict = {}
+
+    def invoke(self, context, event):
+        MZ_OT_setup_mcp._found = setup.check(_prefs())
+        if all(self._found.values()):
+            self.report({"INFO"}, "MCP setup is complete on this PC")
+            return {"FINISHED"}
+        return context.window_manager.invoke_props_dialog(self, title="Set up MCP", confirm_text="Install missing",
+                                                          width=420)
+
+    def draw(self, context):
+        col = self.layout.column()
+        for item in setup.ITEMS:
+            ok = self._found.get(item)
+            col.label(text=f"{item}: {'OK' if ok else 'missing'}", icon="CHECKMARK" if ok else "ERROR")
+        col.separator()
+        col.label(text="Downloads from astral.sh and GitHub. Takes a few minutes.")
+
+    def execute(self, context):
+        missing = [k for k, ok in self._found.items() if not ok]
+        results = []
+
+        def report(item, text):
+            def show(_r=None):
+                if item is None:
+                    failed = [r for r in results if "failed" in r]
+                    _say("Set up MCP: " + ("; ".join(results) if results else "nothing to do"), error=bool(failed))
+                    return
+                results.append(f"{item} {text}")
+                _say(f"Set up MCP: {item} {text}")
+            _results.put((show, None, None))
+
+        setup.install_missing(_prefs(), missing, report, lambda fn: _results.put((lambda _r: fn(), None, None)))
+        self.report({"INFO"}, f"Installing: {', '.join(missing)}…")
+        return {"FINISHED"}
+
+
 class MZ_MT_pie(bpy.types.Menu):
     """West Painter, East Claude Code, South PureRef, North job folder. The Painter tools are in the sidebar."""
     bl_label = "MetaZtech"
@@ -537,10 +581,11 @@ class MZ_PT_apps(bpy.types.Panel):
         else:
             box.label(text=_state["port_note"] or "Blender port: starting…", icon="UNLINKED")
         box.label(text="Pie: Shift+Q")
+        layout.operator("mz.setup_mcp", icon="TOOL_SETTINGS")
 
 
 CLASSES = (MZKitPreferences, MZ_OT_open_painter, MZ_OT_send_to_painter, MZ_OT_update_painter, MZ_OT_bake_in_painter,
-           MZ_OT_load_textures, MZ_OT_open_claude, MZ_OT_open_pureref, MZ_OT_open_job_folder, MZ_MT_pie, MZ_PT_apps)
+           MZ_OT_load_textures, MZ_OT_open_claude, MZ_OT_setup_mcp, MZ_OT_open_pureref, MZ_OT_open_job_folder, MZ_MT_pie, MZ_PT_apps)
 
 
 def register():

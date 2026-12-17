@@ -228,8 +228,10 @@ def claude_mcp_config(sku: str, blender_port: int | None, bridge_port: int, uvx:
         servers["blender"] = {"command": uvx, "args": ["--with", "mcp==1.*", "blender-mcp"],
                               "env": {"BLENDER_PORT": str(blender_port)}}
     if Path(sp_mcp_python).is_file() and Path(sp_mcp_server).is_file():
-        servers["substance-painter"] = {"command": sp_mcp_python, "args": [sp_mcp_server],
-                                        "env": {"SP_BRIDGE_PORT": str(bridge_port)}}
+        env = {"SP_BRIDGE_PORT": str(bridge_port)}
+        if os.name == "nt" and not Path("D:\\").exists():  # SP-MCP keeps its backups on D: by default
+            env["SP_SNAPSHOT_ROOT"] = str(sessions_dir().parent / "Snapshots")
+        servers["substance-painter"] = {"command": sp_mcp_python, "args": [sp_mcp_server], "env": env}
     p = sessions_dir() / f"{sku}.mcp.json"
     p.write_text(json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8")
     return p

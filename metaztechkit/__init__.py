@@ -1,8 +1,8 @@
 """MetaZtech Kit — Blender 5.2+ Extension."""
 import importlib
-from . import alignment, apps, captures, hygiene, links, spec_loader, validator, ui
+from . import alignment, apps, captures, hygiene, links, setup, spec_loader, validator, ui
 
-_SUBMODULES = (spec_loader, alignment, hygiene, captures, validator, links, ui, apps)
+_SUBMODULES = (spec_loader, alignment, hygiene, captures, validator, links, setup, ui, apps)
 
 
 def register():
