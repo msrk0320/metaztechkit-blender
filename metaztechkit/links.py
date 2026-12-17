@@ -168,6 +168,12 @@ def painter_running(sku: str) -> bool:
     return pid_alive(s.get("painter_pid"), "Adobe Substance") and port_up(s.get("painter_link_port"))
 
 
+def find_painter(preferred: str) -> str:
+    """The Painter set in preferences, else the usual install folders. Returns preferred when none exists."""
+    name = r"Adobe\Adobe Substance 3D Painter\Adobe Substance 3D Painter.exe"
+    return find_exe(preferred, rf"%ProgramFiles%\{name}", rf"C:\Tools\{name}") or preferred
+
+
 def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
     if not Path(exe).is_file():
         raise RuntimeError(f"Painter not found: {exe} (set it in MetaZtech Kit preferences)")
@@ -242,11 +248,28 @@ def claude_title(sku: str) -> str:
     return f"Claude - {sku}"
 
 
-def wt_args(folder: str, title: str, claude: str, mcp_config: Path) -> list[str]:
-    """Windows Terminal: new window, fixed title, started in folder, running Claude with the job's MCP config."""
+def find_wt() -> str:
+    """Windows Terminal, also when the WindowsApps folder isn't on this Blender's PATH."""
+    return find_exe("wt.exe", r"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe")
+
+
+def claude_launcher(sku: str, claude: str, mcp_config: Path) -> Path:
+    """A per-job .cmd that runs Claude with the job's MCP config.
+
+    When the default Terminal profile runs as administrator, Windows Terminal restarts itself and passes the whole
+    command on as one quoted program name, so a command with arguments fails (0x80070002). A .cmd needs none.
+    """
+    esc = lambda t: str(t).replace("%", "%%")
+    p = sessions_dir() / f"{sku}.claude.cmd"
+    p.write_text(f'@chcp 65001 >nul\n@"{esc(claude)}" --mcp-config "{esc(mcp_config)}" --strict-mcp-config\n',
+                 encoding="utf-8", newline="\r\n")
+    return p
+
+
+def wt_args(folder: str, title: str, launcher: Path, wt: str = "wt.exe") -> list[str]:
+    """Windows Terminal: new window, fixed title, started in folder, running the job's Claude launcher."""
     esc = lambda t: str(t).replace(";", "\\;")  # wt splits its command line at ';'
-    return ["wt.exe", "-w", "new", "--title", esc(title), "--suppressApplicationTitle", "-d", esc(folder),
-            esc(claude), "--mcp-config", esc(mcp_config), "--strict-mcp-config"]
+    return [wt, "-w", "new", "--title", esc(title), "--suppressApplicationTitle", "-d", esc(folder), esc(launcher)]
 
 
 def find_exe(*candidates: str) -> str:

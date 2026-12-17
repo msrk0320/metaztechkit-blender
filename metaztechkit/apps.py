@@ -264,7 +264,7 @@ class MZ_OT_open_painter(_JobOp, bpy.types.Operator):
                 links.bring_to_front(links.read_session(sku).get("painter_pid"))
                 return {"FINISHED"}
             mesh = None if spp else _painter_mesh(context, folder, sku)
-            links.start_painter(sku, os.path.expandvars(_prefs().painter_exe), str(spp) if spp else None)
+            links.start_painter(sku, links.find_painter(os.path.expandvars(_prefs().painter_exe)), str(spp) if spp else None)
             if mesh:
                 _send_when_up(sku, mesh, str(folder / f"{sku}.spp"), size)
             self.report({"INFO"}, f"Starting Painter for {sku}…")
@@ -292,7 +292,7 @@ class MZ_OT_send_to_painter(_JobOp, bpy.types.Operator):
                 _background(lambda: links.link_call(port, "/open", {"mesh": mesh, "spp": str(spp), "size": size}),
                             lambda _r: _say(f"Sent {sku} to Painter"), "Send to Painter")
             else:
-                links.start_painter(sku, os.path.expandvars(_prefs().painter_exe))
+                links.start_painter(sku, links.find_painter(os.path.expandvars(_prefs().painter_exe)))
                 _send_when_up(sku, mesh, str(spp), size)
                 self.report({"INFO"}, "Starting Painter…")
         except Exception as e:  # noqa: BLE001
@@ -447,13 +447,16 @@ class MZ_OT_open_claude(_JobOp, bpy.types.Operator):
             claude = links.find_exe(p.claude_exe, "claude.exe", "claude")
             if not claude:
                 raise RuntimeError("Claude Code not found; set its path in MetaZtech Kit preferences")
+            wt = links.find_wt()
+            if not wt:
+                raise RuntimeError("Windows Terminal not found; install it from the Microsoft Store")
             uvx = links.find_exe(p.uvx_exe, "uvx.exe", "uvx")
             sp_dir = Path(bpy.path.abspath(p.sp_mcp_dir))
             ports = links.painter_ports(sku)
             cfg = links.claude_mcp_config(sku, _state["blender_port"] if uvx else None, ports["painter_bridge_port"],
                                           uvx, str(sp_dir / ".venv" / "Scripts" / "python.exe"),
                                           str(sp_dir / "server" / "sp_mcp.py"))
-            subprocess.Popen(links.wt_args(str(blend_dir), title, claude, cfg), close_fds=True)
+            subprocess.Popen(links.wt_args(str(blend_dir), title, links.claude_launcher(sku, claude, cfg), wt), close_fds=True)
             links.write_session(sku, claude_title=title, claude_mcp=str(cfg))
             note = f" (Blender port {_state['blender_port']})" if _state["blender_port"] else f" ({_state['port_note']})"
             self.report({"INFO"}, f"Opening Claude Code in {blend_dir.name}{note}")
