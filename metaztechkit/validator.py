@@ -7,13 +7,15 @@ import shutil
 import struct
 import tempfile
 import zipfile
+import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import bpy
 
-from .alignment import GUIDES_COLLECTION, IN_TO_M
-from .hygiene import inspect_meshes
+from .alignment import not_delivered, to_object_mode
+from .hygiene import inspect_meshes, model_checksum
 
 CORE_MAPS = ["BaseColor", "Metalness", "Normal", "Occlusion", "Roughness"]
 OPTIONAL_MAPS = ["Opacity", "Emissive", "Height"]
@@ -21,6 +23,7 @@ VALID_POT_SIZES = {256, 512, 1024, 2048, 4096}
 MAX_FBX_MB = 10.0
 MAX_LP_GLB_MB = 15.0
 MAX_HP_GLB_MB = 50.0
+LEFT_OUT_HELP = "Show and select them, or turn on 'Disable in Viewports' for meshes that are not part of the product."
 
 
 def _read_png_dimensions(path: Path) -> tuple[int, int] | None:
@@ -35,14 +38,35 @@ def _read_png_dimensions(path: Path) -> tuple[int, int] | None:
         return None
 
 
+@contextmanager
+def _only_selected(objs: list[bpy.types.Object]):
+    """Select exactly these objects for an exporter, then restore the user's selection."""
+    to_object_mode(bpy.context)
+    old_sel = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in objs:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = objs[0]
+        skipped = [o.name for o in objs if not o.select_get()]
+        if skipped:
+            raise ValueError(f"Hidden or locked mesh(es) cannot be exported: {', '.join(skipped)}")
+        yield
+    finally:
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in old_sel:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = old_active
+
+
 def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str) -> tuple[float | None, float | None, str]:
     """Export temporary local HP GLB (raw PNGs <= 50 MB) and LP GLB (WebP + Draco <= 15 MB)."""
     if not objs:
         return None, None, "No target meshes"
 
-    old_sel = [o for o in bpy.context.selected_objects]
-    old_active = bpy.context.view_layer.objects.active
     temp_nodes = []
+    cut_links = []  # the user's own links that the temporary textures replace
 
     try:
         if textures_dir and textures_dir.exists():
@@ -73,6 +97,7 @@ def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | 
                         p = textures_dir / f"{sku}_{mat.name}_{map_name}.png"
                         if not p.exists():
                             continue
+                        cut_links += [(nt, l.from_socket, l.to_socket) for l in bsdf.inputs[inp_name].links]
                         img = bpy.data.images.load(str(p), check_existing=True)
                         img.colorspace_settings.name = cs
                         node = nt.nodes.new("ShaderNodeTexImage")
@@ -83,15 +108,10 @@ def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | 
                             temp_nodes.append((nt, nm))
                             nt.links.new(node.outputs["Color"], nm.inputs["Color"])
                             nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
-                        elif inp_name in bsdf.inputs:
+                        else:
                             nt.links.new(node.outputs["Color"], bsdf.inputs[inp_name])
 
-        bpy.ops.object.select_all(action="DESELECT")
-        for o in objs:
-            o.select_set(True)
-        bpy.context.view_layer.objects.active = objs[0]
-
-        with tempfile.TemporaryDirectory() as td:
+        with _only_selected(objs), tempfile.TemporaryDirectory() as td:
             hp_path = Path(td) / f"{sku}_hp.glb"
             lp_path = Path(td) / f"{sku}_lp.glb"
             bpy.ops.export_scene.gltf(
@@ -123,12 +143,51 @@ def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | 
                 nt.nodes.remove(node)
             except Exception:
                 pass
-        bpy.ops.object.select_all(action="DESELECT")
-        for o in old_sel:
-            if o.name in bpy.data.objects:
-                o.select_set(True)
-        if old_active and old_active.name in bpy.data.objects:
-            bpy.context.view_layer.objects.active = old_active
+        for nt, src, dest in cut_links:
+            nt.links.new(src, dest)
+
+
+def _pack_info(zip_path: Path) -> dict:
+    """What export_fbx_and_pack_zip noted in the ZIP comment; empty for ZIPs made another way or before 1.0.5."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            info = json.loads(zf.comment or b"{}")
+        return info if isinstance(info, dict) else {}
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return {}
+
+
+def _check_zip(zip_path: Path, deliv_dir: Path, sku: str, materials: list[str], objs: list[bpy.types.Object]) -> tuple[str, str]:
+    """The ZIP must hold the same files as the deliverable folder, every required map, and the current model."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            packed = {i.filename: i.CRC for i in zf.infolist() if not i.is_dir()}
+            if zf.testzip():
+                return "FAIL", f"{sku}.zip is damaged. Pack it again."
+    except (OSError, zipfile.BadZipFile) as exc:
+        return "FAIL", f"Corrupt ZIP: {exc}"
+    required = {f"{sku}/{sku}.fbx"} | {f"{sku}/Textures/{sku}_{m}_{k}.png" for m in materials for k in CORE_MAPS}
+    optional = {f"{sku}/Textures/{sku}_{m}_{k}.png" for m in materials for k in OPTIONAL_MAPS}
+    files = {n: deliv_dir.parent / n for n in required | optional | set(packed)}
+    disk = {n: zlib.crc32(p.read_bytes()) for n, p in files.items() if p.is_file()}
+    problems = [
+        f"{what}: {', '.join(sorted(Path(n).name for n in names))}"
+        for what, names in (
+            ("missing", (required | set(disk)) - set(packed)),
+            ("not in the deliverable folder", set(packed) - set(disk)),
+            ("changed since packing", {n for n in packed if n in disk and packed[n] != disk[n]}),
+        )
+        if names
+    ]
+    if problems:
+        return "FAIL", f"{sku}.zip {'; '.join(problems)}. Pack it again."
+    size = f"{zip_path.stat().st_size / (1024 * 1024):.2f} MB, 1 FBX + {len(packed) - 1} PNGs"
+    model = _pack_info(zip_path).get("model")
+    if model is None:
+        return "PASS", f"{sku}.zip matches the deliverable folder ({size}). Packed before 1.0.5, so the model was not compared."
+    if model != model_checksum(objs):
+        return "WARN", f"The model changed after {sku}.zip was packed. Pack it again."
+    return "PASS", f"{sku}.zip matches the model and the deliverable folder ({size})"
 
 
 def run_validator_v2(
@@ -232,14 +291,12 @@ def run_validator_v2(
     else:
         add("materials", "GEOMETRY", "Materials", "PASS", f"{len(geo['materials'])} material(s): {', '.join(geo['materials'])}")
 
-    # 8. Scene Cleanliness (non-guide stray objects check)
-    non_mesh = [
-        o.name for o in objs if o.type != "MESH"
-    ]
-    if non_mesh:
-        add("scene_clean", "GEOMETRY", "Deliverable Meshes Only", "FAIL", f"Non-mesh objects selected: {', '.join(non_mesh)}")
+    # 8. Every product mesh is checked and can be exported
+    left_out = not_delivered(context, objs)
+    if left_out:
+        add("all_parts", "GEOMETRY", "All Parts Included", "FAIL", f"Not selected, hidden or locked: {', '.join(left_out)}. {LEFT_OUT_HELP}")
     else:
-        add("scene_clean", "GEOMETRY", "Deliverable Meshes Only", "PASS", "Meshes only (no cameras/lights/empties)")
+        add("all_parts", "GEOMETRY", "All Parts Included", "PASS", f"All {len(objs)} product mesh(es) included")
 
     # 9. Mesh Health
     if geo["loose_verts"] > 0 or geo["zero_area_faces"] > 0:
@@ -277,7 +334,10 @@ def run_validator_v2(
         t_sorted = sorted(target_dims_in)
         r_sorted = sorted(d_in)
         max_rel = max(abs(a - b) / max(a, b, 0.01) for a, b in zip(t_sorted, r_sorted))
-        if max_rel > 0.03:
+        target_h = target_dims_in[2]
+        if max_rel <= 0.03 and abs(d_in[2] - target_h) / max(d_in[2], target_h, 0.01) > 0.03:
+            add("dimensions", "ALIGNMENT", "Dimensions vs Target", "FAIL", f"{dim_str}: sizes match but the height should be {target_h} in. The model is lying on the wrong side.")
+        elif max_rel > 0.03:
             add("dimensions", "ALIGNMENT", "Dimensions vs Target", "FAIL", f"{dim_str} differs {max_rel*100:.1f}% from target {target_dims_in} in")
         else:
             add("dimensions", "ALIGNMENT", "Dimensions vs Target", "PASS", f"{dim_str} matches target within {max_rel*100:.1f}%")
@@ -365,17 +425,8 @@ def run_validator_v2(
     if not zip_path.exists():
         add("zip_verify", "PACKAGE", "ZIP Integrity", "WARN", f"{sku}.zip not packed yet")
     else:
-        try:
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                names = zf.namelist()
-                has_fbx = any(n.endswith(f"{sku}.fbx") for n in names)
-                png_cnt = sum(1 for n in names if n.endswith(".png"))
-                if has_fbx and png_cnt > 0:
-                    add("zip_verify", "PACKAGE", "ZIP Integrity", "PASS", f"{sku}.zip verified ({zip_path.stat().st_size/(1024*1024):.2f} MB, 1 FBX + {png_cnt} PNGs)")
-                else:
-                    add("zip_verify", "PACKAGE", "ZIP Integrity", "FAIL", f"{sku}.zip missing FBX or PNGs")
-        except Exception as exc:
-            add("zip_verify", "PACKAGE", "ZIP Integrity", "FAIL", f"Corrupt ZIP: {exc}")
+        status, detail = _check_zip(zip_path, deliv_dir, sku, geo["materials"], objs)
+        add("zip_verify", "PACKAGE", "ZIP Integrity", status, detail)
 
     counts = {
         "PASS": sum(1 for c in checks if c["status"] == "PASS"),
@@ -531,9 +582,29 @@ def _place_texture(src: Path, dest: Path, rename: bool) -> None:
             bpy.data.images.remove(img)
 
 
-def collect_textures(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> list[Path]:
-    """Fill <SKU>/Textures with exactly named <SKU>_<Material>_<Map>.png files and return them.
+def _keep_texture(img: bpy.types.Image, dest: Path, last_crc: int | None) -> bool:
+    """Whether the PNG on disk stays instead of the image stored inside the .blend."""
+    if not img.packed_file:
+        return True
+    crc = zlib.crc32(img.packed_file.data)
+    if last_crc is not None:
+        return crc == last_crc  # unchanged since the last pack, so a newer export on disk is not overwritten
+    if crc == zlib.crc32(dest.read_bytes()):
+        return True
+    with tempfile.TemporaryDirectory() as td:
+        copy = Path(td) / "copy.png"
+        _save_image_as_png(img, copy)
+        if copy.read_bytes() == dest.read_bytes():
+            return True
+    raise ValueError(
+        f"'{img.name}' packed in the .blend and {dest.name} in Textures/ are different. Delete {dest.name} to use the packed one, or unpack the image."
+    )
 
+
+def collect_textures(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> tuple[list[Path], dict[str, int]]:
+    """Fill <SKU>/Textures with exactly named <SKU>_<Material>_<Map>.png files.
+
+    Returns those files, and the checksum of each image that is packed in the .blend.
     Uses the image in the material first, then a matching export in the job folder. A file already in
     Textures/ is only replaced by a newer one. Raises ValueError before writing if a required map is missing.
     """
@@ -569,6 +640,9 @@ def collect_textures(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> l
     if missing:
         raise ValueError(f"ZIP not made. Missing textures: {', '.join(missing)}")
 
+    last = _pack_info(job_dir / f"{sku}.zip").get("packed", {})
+    kept = {d for d, s in plan if isinstance(s, bpy.types.Image) and d.is_file() and _keep_texture(s, d, last.get(d.name))}
+
     tex_dir.mkdir(parents=True, exist_ok=True)
     for dest, src in plan:
         # Names on disk, because Windows treats .PNG and .png as the same file
@@ -579,9 +653,10 @@ def collect_textures(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> l
             # Rename a wrongly named file inside Textures/, unless another map or material also needs it
             shared = sum(s == src for _, s in plan) > 1 or src.name in {d.name for d, _ in plan}
             _place_texture(src, dest, rename=src.parent.resolve() == tex_dir.resolve() and not shared)
-        elif not exact:
+        elif dest not in kept or not exact:
             _save_image_as_png(src, dest)
-    return [dest for dest, _ in plan]
+    packed = {d.name: zlib.crc32(s.packed_file.data) for d, s in plan if isinstance(s, bpy.types.Image) and s.packed_file}
+    return [dest for dest, _ in plan], packed
 
 
 def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> dict:
@@ -589,18 +664,15 @@ def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: st
     if not objs:
         raise ValueError("No target meshes selected for export.")
 
+    left_out = not_delivered(bpy.context, objs)
+    if left_out:
+        raise ValueError(f"ZIP not made. Not selected, hidden or locked: {', '.join(left_out)}. {LEFT_OUT_HELP}")
+
     deliv_dir = job_dir / sku
-    textures = collect_textures(objs, job_dir, sku)
+    textures, packed = collect_textures(objs, job_dir, sku)
     fbx_path = deliv_dir / f"{sku}.fbx"
 
-    old_sel = [o for o in bpy.context.selected_objects]
-    old_active = bpy.context.view_layer.objects.active
-    try:
-        bpy.ops.object.select_all(action="DESELECT")
-        for o in objs:
-            o.select_set(True)
-        bpy.context.view_layer.objects.active = objs[0]
-
+    with _only_selected(objs):
         bpy.ops.export_scene.fbx(
             filepath=str(fbx_path),
             use_selection=True,
@@ -613,19 +685,15 @@ def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: st
             mesh_smooth_type="FACE",
             path_mode="AUTO",
         )
-    finally:
-        bpy.ops.object.select_all(action="DESELECT")
-        for o in old_sel:
-            if o.name in bpy.data.objects:
-                o.select_set(True)
-        if old_active and old_active.name in bpy.data.objects:
-            bpy.context.view_layer.objects.active = old_active
 
     zip_path = job_dir / f"{sku}.zip"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    draft = job_dir / f"{sku}.zip.part"  # a failed pack keeps the previous ZIP
+    with zipfile.ZipFile(draft, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.comment = json.dumps({"model": model_checksum(objs), "packed": packed}).encode()
         zf.write(fbx_path, arcname=f"{sku}/{sku}.fbx")
         for p in sorted(textures):
             zf.write(p, arcname=f"{sku}/Textures/{p.name}")
+    draft.replace(zip_path)
 
     return {
         "fbx_path": str(fbx_path),

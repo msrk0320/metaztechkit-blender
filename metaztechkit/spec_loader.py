@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 import bpy
 
@@ -10,54 +11,66 @@ from .alignment import use_inches
 DEFAULT_JOBS_ROOT = Path(r"D:\SharedFolder\MetaZTech_Nitesh\Jobs")
 
 
-def find_job_spec_for_context(context: bpy.types.Context | None = None) -> Path | None:
-    """Auto-discover job_spec.json from:
-    1. Explicit Job Folder in scene.mz_kit.job_dir
-    2. Current .blend folder or its parent
-    3. Default Jobs root using typed SKU code
-    4. Default Jobs root using active/selected/first non-guide mesh name
-    """
-    candidates: list[Path] = []
+def _blend_job_folder() -> Path | None:
+    """The job folder the open .blend is saved in, if it is in one."""
+    if not bpy.data.filepath:
+        return None
+    base = Path(bpy.data.filepath).resolve().parent
+    for d in (base, base.parent):
+        if (d / "job_spec.json").is_file():
+            return d
+    # <SKU>/<SKU> is the deliverable folder, so the outer one is the job
+    return next((d for d in (base.parent, base) if re.fullmatch(r"MAYA\d+", d.name, re.IGNORECASE)), None)
 
-    if context and hasattr(context.scene, "mz_kit"):
-        props = context.scene.mz_kit
-        if props.job_dir:
-            candidates.append(Path(bpy.path.abspath(props.job_dir)) / "job_spec.json")
-        sku = (props.sku_code or "").strip().upper()
-        if sku:
-            candidates.append(DEFAULT_JOBS_ROOT / sku / "job_spec.json")
 
-    fp = bpy.data.filepath
-    if fp:
-        base = Path(fp).resolve().parent
-        candidates.append(base / "job_spec.json")
-        candidates.append(base.parent / "job_spec.json")
+def _locate_job(context: bpy.types.Context) -> tuple[Path | None, str]:
+    """Job folder and SKU: what the user typed or picked, then the .blend's own job, then the job loaded before."""
+    p = context.scene.mz_kit
+    sku = (p.sku_code or "").strip().upper()
+    folder = Path(bpy.path.abspath(p.job_dir)) if p.job_dir else None
+    own = _blend_job_folder()
+    loaded_dir, loaded_sku = p.loaded_dir, p.loaded_sku
+    if p.spec_loaded and folder and not loaded_dir:  # .blend saved by 1.0.4 or older
+        loaded_dir, loaded_sku = p.job_dir, folder.name.upper()
+    typed = bool(sku) and sku != loaded_sku
 
-    # Auto-detect from active or scene mesh name
-    mesh_names: list[str] = []
-    if context and context.active_object and context.active_object.type == "MESH":
-        mesh_names.append(context.active_object.name)
-    if context:
-        for o in context.selected_objects:
-            if o.type == "MESH" and o.name not in mesh_names:
-                mesh_names.append(o.name)
-    for o in bpy.data.objects:
-        if o.type == "MESH" and not o.name.startswith("_MZ_") and not o.name.endswith("_HP") and o.name not in mesh_names:
-            mesh_names.append(o.name)
+    if folder and p.job_dir != loaded_dir:
+        return folder, sku if typed else folder.name.upper()
+    if typed:
+        roots = [d.parent for d in (own, folder) if d] + [DEFAULT_JOBS_ROOT, DEFAULT_JOBS_ROOT.parent]
+        return next((r / sku for r in roots if (r / sku).is_dir()), None), sku
+    # A copied .blend still holds the job it was copied from
+    if own and own != folder and (not folder or str(Path(bpy.data.filepath).resolve().parent) != p.loaded_for):
+        return own, own.name.upper()
+    return folder, sku or (folder.name.upper() if folder else "")
 
-    for name in mesh_names:
-        stem = name.split(".")[0].strip().upper()
-        if stem:
-            candidates.append(DEFAULT_JOBS_ROOT / stem / "job_spec.json")
 
-    for c in candidates:
-        if c.is_file():
-            return c
+def current_job(context: bpy.types.Context) -> tuple[Path, str]:
+    """Folder and SKU for captures, the report, FBX and ZIP."""
+    folder, sku = _locate_job(context)
+    if folder is None and bpy.data.filepath:
+        folder = Path(bpy.data.filepath).resolve().parent
+    if folder is None:
+        root = DEFAULT_JOBS_ROOT if DEFAULT_JOBS_ROOT.exists() else Path.home() / "MetaZtech_Jobs"
+        folder = root / (sku or "UNTITLED")
+    return folder, sku or folder.name.upper()
+
+
+def find_job_spec_for_context(context: bpy.types.Context) -> Path | None:
+    """job_spec.json of the current job, or of a job named like one of the meshes."""
+    folder, sku = _locate_job(context)
+    if folder and (folder / "job_spec.json").is_file():
+        return folder / "job_spec.json"
+    if sku:
+        return None
+    active = context.active_object
+    meshes = ([active] if active else []) + list(context.selected_objects) + list(bpy.data.objects)
+    for o in meshes:
+        stem = o.name.split(".")[0].strip()
+        spec = DEFAULT_JOBS_ROOT / stem / "job_spec.json"
+        if o.type == "MESH" and stem and not stem.startswith("_MZ_") and spec.is_file():
+            return spec
     return None
-
-
-def find_job_spec_for_blend() -> Path | None:
-    return find_job_spec_for_context(bpy.context)
 
 
 def apply_job_spec_to_scene(scene: bpy.types.Scene, spec_path: Path) -> dict:
@@ -65,13 +78,12 @@ def apply_job_spec_to_scene(scene: bpy.types.Scene, spec_path: Path) -> dict:
     use_inches(scene)
     props = scene.mz_kit
     job = data.get("job") or {}
-    vb = data.get("validation_budget") or {}
     da = data.get("dimensions_audit") or {}
     sop = data.get("sop_match") or {}
     tr = data.get("triage") or {}
 
     props.job_dir = str(spec_path.parent)
-    props.sku_code = (job.get("job_code") or "").strip().upper()
+    props.sku_code = (job.get("job_code") or spec_path.parent.name).strip().upper()
     props.job_name = (job.get("job_name") or "")[:140]
 
     comp = job.get("complexity") or "Medium"
@@ -79,8 +91,6 @@ def apply_job_spec_to_scene(scene: bpy.types.Scene, spec_path: Path) -> dict:
         props.complexity = comp
     else:
         props.complexity = "Medium"
-
-    props.poly_cap = int(vb.get("max_tris") or (400000 if comp in ("Complex", "Super Complex-1") else 200000))
 
     align = (sop.get("effective_alignment") or "Floor").strip().upper()
     if align in ("FLOOR", "WALL", "CEILING"):
@@ -97,7 +107,8 @@ def apply_job_spec_to_scene(scene: bpy.types.Scene, spec_path: Path) -> dict:
     props.sop_front_rule = (sop.get("front_z_rule_maya") or "")[:200]
     props.lane_label = tr.get("lane") or ""
     props.dim_audit_status = da.get("status") or "INFO"
-    rules = sop.get("style_rules") or []
-    props.sop_style_summary = " | ".join(r[:110] for r in rules[:2])
     props.spec_loaded = True
+    props.loaded_dir = props.job_dir
+    props.loaded_sku = props.sku_code
+    props.loaded_for = str(Path(bpy.data.filepath).resolve().parent) if bpy.data.filepath else ""
     return data

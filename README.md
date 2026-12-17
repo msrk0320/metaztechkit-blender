@@ -16,4 +16,5 @@ Whenever a new version is published to `main`, Blender automatically shows an **
 ## Publishing an Update (Maintainer)
 
 1. Bump `version` in `metaztechkit/blender_manifest.toml`.
-2. Run `.\Publish-Update.ps1` (rebuilds `dist/`, reinstalls locally in Blender 5.2, commits, and pushes to GitHub).
+2. Run `.\Publish-Update.ps1` (runs the tests, rebuilds `dist/`, commits, and pushes to GitHub). MetaZtech Workbench then updates Blender on every PC.
+3. To run only the tests: `.\Run-Tests.ps1`.

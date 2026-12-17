@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import bpy
 import bmesh
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 GUIDES_COLLECTION = "_MZ_GUIDES"
 IN_TO_M = 0.0254
@@ -18,21 +18,36 @@ def use_inches(scene: bpy.types.Scene) -> None:
     units.scale_length = 1.0
 
 
-def get_target_meshes(context: bpy.types.Context) -> list[bpy.types.Object]:
-    """Return selected non-guide meshes, or the single SKU mesh if nothing selected."""
-    sel = [
-        o for o in context.selected_objects
-        if o.type == "MESH" and not _is_guide(o)
-    ]
-    if sel:
-        return sel
-    sku = (context.scene.mz_kit.sku_code or "").strip()
-    if sku and sku in bpy.data.objects and bpy.data.objects[sku].type == "MESH":
-        return [bpy.data.objects[sku]]
+def all_meshes(context: bpy.types.Context) -> list[bpy.types.Object]:
+    """Every product mesh. Guides, *_HP meshes and anything disabled or excluded in the Outliner are not part of it."""
     return [
-        o for o in context.scene.objects
+        o for o in context.view_layer.objects
         if o.type == "MESH" and not o.hide_viewport and not _is_guide(o) and not o.name.endswith("_HP")
     ]
+
+
+def product_meshes(context: bpy.types.Context, sku: str) -> list[bpy.types.Object]:
+    """The mesh named after the SKU, or every product mesh."""
+    obj = context.view_layer.objects.get(sku) if sku else None
+    return [obj] if obj and obj.type == "MESH" else all_meshes(context)
+
+
+def get_target_meshes(context: bpy.types.Context) -> list[bpy.types.Object]:
+    """Selected non-guide meshes, or the product when nothing is selected."""
+    sel = [o for o in context.selected_objects if o.type == "MESH" and not _is_guide(o)]
+    return sel or product_meshes(context, (context.scene.mz_kit.sku_code or "").strip())
+
+
+def not_delivered(context: bpy.types.Context, objs: list[bpy.types.Object]) -> list[str]:
+    """Names of product meshes that exporting `objs` would leave out: not a target, hidden or not selectable."""
+    return [o.name for o in all_meshes(context) if o not in objs] + [
+        o.name for o in objs if not o.visible_get() or o.hide_select
+    ]
+
+
+def to_object_mode(context: bpy.types.Context) -> None:
+    if context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
 
 
 def _is_guide(obj: bpy.types.Object) -> bool:
@@ -56,6 +71,28 @@ def combined_world_bbox(objs: list[bpy.types.Object]) -> tuple[Vector, Vector]:
     return Vector((min(xs), min(ys), min(zs))), Vector((max(xs), max(ys), max(zs)))
 
 
+def _transform_and_apply(objs: list[bpy.types.Object], matrix: Matrix) -> None:
+    """Move all meshes by one world-space matrix and write it into the mesh, leaving every origin at (0,0,0)."""
+    bpy.context.view_layer.update()
+    # Other objects parented to these meshes stay where they are, as with Blender's own Apply.
+    goal = {o: o.matrix_world.copy() for o in bpy.context.view_layer.objects if o.parent in objs}
+    for o in objs:
+        world = matrix @ o.matrix_world
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        o.data.transform(world, shape_keys=True)
+        if world.determinant() < 0:
+            o.data.flip_normals()  # a mirrored object would be inside out
+        goal[o] = Matrix.Identity(4)
+
+    def depth(o):
+        return 0 if o.parent is None else 1 + depth(o.parent)
+
+    for o in sorted(goal, key=depth):
+        o.matrix_world = goal[o]
+        bpy.context.view_layer.update()
+
+
 def snap_objects_to_mount(objs: list[bpy.types.Object], mount_type: str) -> dict:
     """Snap meshes to exact Floor / Wall / Ceiling origin (0,0,0) and set object origins to (0,0,0)."""
     if not objs:
@@ -77,23 +114,7 @@ def snap_objects_to_mount(objs: list[bpy.types.Object], mount_type: str) -> dict
         # FLOOR: lowest point at Z=0, centered X & Y
         delta = Vector((-cx, -cy, -min_v.z))
 
-    for o in objs:
-        o.location += delta
-
-    bpy.context.view_layer.update()
-
-    # Move origins cleanly to world (0,0,0) via mesh vertex transform so no cursor side effects
-    for o in objs:
-        mw = o.matrix_world.copy()
-        if o.data and o.data.users == 1:
-            o.data.transform(mw)
-            o.matrix_world.identity()
-        else:
-            # Shared mesh data: keep location/rotation/scale applied safely via single-user copy?
-            # Never silently break shared data; just leave matrix_world aligned at origin if already centered
-            pass
-
-    bpy.context.view_layer.update()
+    _transform_and_apply(objs, Matrix.Translation(delta))
     new_min, new_max = combined_world_bbox(objs)
     dims_m = new_max - new_min
     return {
@@ -144,17 +165,12 @@ def scale_objects_to_target(
             tz / cur.z if cur.z > 1e-6 else 1.0,
         ))
 
-    for o in objs:
-        o.scale = Vector((o.scale.x * scale_vec.x, o.scale.y * scale_vec.y, o.scale.z * scale_vec.z))
-    bpy.context.view_layer.update()
+    _transform_and_apply(objs, Matrix.Diagonal((*scale_vec, 1.0)))
     return snap_objects_to_mount(objs, mount_type)
 
 
 def rotate_objects_z_90(objs: list[bpy.types.Object], mount_type: str, degrees: float = 90.0) -> dict:
-    rad = math.radians(degrees)
-    for o in objs:
-        o.rotation_euler.z += rad
-    bpy.context.view_layer.update()
+    _transform_and_apply(objs, Matrix.Rotation(math.radians(degrees), 4, "Z"))
     return snap_objects_to_mount(objs, mount_type)
 
 
@@ -168,12 +184,9 @@ def fix_thin_depth(objs: list[bpy.types.Object], mount_type: str, min_depth_m: f
     thin_val, thin_idx = min(axes, key=lambda x: x[0])
     if thin_val < 1e-6:
         return {"ok": False, "error": "Thinnest axis is 0 (flat plane); add Solidify modifier first."}
-    factor = min_depth_m / thin_val
-    for o in objs:
-        s = list(o.scale)
-        s[thin_idx] *= factor
-        o.scale = Vector(s)
-    bpy.context.view_layer.update()
+    scale = [1.0, 1.0, 1.0, 1.0]
+    scale[thin_idx] = min_depth_m / thin_val
+    _transform_and_apply(objs, Matrix.Diagonal(scale))
     return snap_objects_to_mount(objs, mount_type)
 
 

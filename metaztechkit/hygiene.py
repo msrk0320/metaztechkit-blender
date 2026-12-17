@@ -1,8 +1,11 @@
 """Mesh hygiene, cleanup, n-gon triangulation, and live polycount/geometry diagnostics."""
 from __future__ import annotations
 
+import zlib
+
 import bpy
 import bmesh
+import numpy as np
 from mathutils import Vector
 
 from .alignment import combined_world_bbox, IN_TO_M
@@ -82,11 +85,36 @@ def inspect_meshes(objs: list[bpy.types.Object]) -> dict:
     }
 
 
-def clean_meshes(objs: list[bpy.types.Object], merge_dist: float = 0.0) -> dict:
-    """Remove loose verts, degenerate faces, triangulate n-gons, recalculate normals outside.
+def model_checksum(objs: list[bpy.types.Object]) -> int:
+    """Changes when the exported shape, UVs or material slots change."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    crc = 0
+    for o in sorted(objs, key=lambda o: o.name):
+        eo = o.evaluated_get(depsgraph)
+        me = eo.to_mesh()
+        try:
+            me.transform(eo.matrix_world)
+            co = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            corners = np.empty(len(me.loops), np.int32)
+            me.loops.foreach_get("vertex_index", corners)
+            slots = np.empty(len(me.polygons), np.int32)
+            me.polygons.foreach_get("material_index", slots)
+            arrays = [np.rint(co * 1e6).astype(np.int64), corners, slots]
+            for layer in me.uv_layers:
+                uv = np.empty(len(me.loops) * 2, np.float32)
+                layer.uv.foreach_get("vector", uv)
+                arrays.append(np.rint(uv * 1e6).astype(np.int64))
+            for arr in arrays:
+                crc = zlib.crc32(arr.tobytes(), crc)
+            crc = zlib.crc32("|".join(m.name if m else "" for m in me.materials).encode(), crc)
+        finally:
+            eo.to_mesh_clear()
+    return crc
 
-    merge_dist defaults to 0.0 to avoid Blender 5.2 remove_doubles merging touching sub-parts.
-    """
+
+def clean_meshes(objs: list[bpy.types.Object]) -> dict:
+    """Remove loose verts, degenerate faces, triangulate n-gons, recalculate normals outside."""
     removed_loose = 0
     triangulated_ngons = 0
     for o in objs:
@@ -101,10 +129,6 @@ def clean_meshes(objs: list[bpy.types.Object], merge_dist: float = 0.0) -> dict:
         removed_loose += len(loose)
         if loose:
             bmesh.ops.delete(bm, geom=loose, context="VERTS")
-
-        # Merge very close duplicate verts
-        if merge_dist > 0:
-            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=merge_dist)
 
         # Remove degenerate / zero-area faces
         bmesh.ops.dissolve_degenerate(bm, dist=1e-6, edges=bm.edges)
