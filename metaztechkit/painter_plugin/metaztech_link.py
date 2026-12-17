@@ -100,6 +100,31 @@ def _set_size(size):
             sp_log.warning("MetaZtech Link: could not set %s to %d px: %s" % (ts.name(), 2 ** size, e))
 
 
+# The channels every new job project starts with (Painter's Manage channels window), on every texture set.
+# (ChannelType name, format name): Base color, Base metalness, Specular roughness, Emission color, Opacity,
+# Height, Normal, Ambient occlusion.
+DEFAULT_CHANNELS = (("BaseColor", "sRGB8"), ("Metallic", "L8"), ("Roughness", "L8"), ("Emissive", "sRGB8"),
+                    ("Opacity", "L8"), ("Height", "L16F"), ("Normal", "RGB16F"), ("AO", "L8"))
+
+
+def _add_channels():
+    """Add the default channels that a texture set doesn't have yet. Existing channels are left as they are."""
+    added, failed = 0, []
+    for ts in sp_textureset.all_texture_sets():
+        for stack in ts.all_stacks():
+            for kind, fmt in DEFAULT_CHANNELS:
+                try:
+                    ctype = getattr(sp_textureset.ChannelType, kind)
+                    if not stack.has_channel(ctype):
+                        stack.add_channel(ctype, getattr(sp_textureset.ChannelFormat, fmt))
+                        added += 1
+                except Exception as e:
+                    failed.append("%s/%s: %s" % (ts.name(), kind, e))
+    if failed:
+        sp_log.warning("MetaZtech Link: could not add channels: %s" % "; ".join(failed))
+    return added
+
+
 # ---------- routes ----------
 
 def _open(data):
@@ -121,6 +146,7 @@ def _open(data):
 
     def loaded():
         _set_size(size)
+        _add_channels()
         if spp and not os.path.exists(spp):
             try:
                 project.save_as(spp, project.ProjectSaveMode.Full)
