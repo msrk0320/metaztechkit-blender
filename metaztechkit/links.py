@@ -1,0 +1,263 @@
+"""Pairing of one Blender with its own Painter, PureRef and Claude Code, without bpy (testable on its own).
+
+Every Blender gets its own BlenderMCP port. The Painter and Claude it starts get ports of their own, written to a
+session file per job: %LOCALAPPDATA%\\MetaZtech\\sessions\\<SKU>.json. Workbench's Close job reads the same file.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shutil
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BLENDER_PORTS = range(9876, 9950)
+LINK_PORTS = range(27290, 27390)     # MetaZtech Link in Painter (never MadPlugin's 27190 or sp_bridge's 27182)
+BRIDGE_PORTS = range(27390, 27490)   # SP-MCP sp_bridge in Painter, for Claude
+CREATE_NO_WINDOW = 0x08000000
+PLUGIN_NAME = "metaztech_link.py"
+
+
+# ---------- ports ----------
+
+def port_free(port: int) -> bool:
+    """True when nothing listens on 127.0.0.1:port and it can be bound without SO_REUSEADDR."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+        return False
+    except OSError:
+        pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def pick_port(ports, taken=()) -> int:
+    for p in ports:
+        if p not in taken and port_free(p):
+            return p
+    raise RuntimeError(f"No free port between {ports.start} and {ports.stop - 1}")
+
+
+def port_up(port: int | None) -> bool:
+    if not port:
+        return False
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+# ---------- session file ----------
+
+def sessions_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    d = Path(base) / "MetaZtech" / "sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def session_path(sku: str) -> Path:
+    return sessions_dir() / f"{sku}.json"
+
+
+def read_session(sku: str) -> dict:
+    try:
+        return json.loads(session_path(sku).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_session(sku: str, **changes) -> dict:
+    data = read_session(sku)
+    data.update(changes)
+    data["sku"] = sku
+    p = session_path(sku)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+    return data
+
+
+def pid_alive(pid: int | None, name: str = "") -> bool:
+    """True when pid runs (and its exe name starts with `name`, so a reused pid doesn't count)."""
+    if not pid:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except OSError:
+            return False
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"], capture_output=True,
+                         text=True, creationflags=CREATE_NO_WINDOW).stdout
+    return f'"{int(pid)}"' in out and out.strip().strip('"').lower().startswith(name.lower())
+
+
+# ---------- Painter link (HTTP, JSON) ----------
+
+def link_call(port: int, path: str, data: dict | None = None, timeout: float = 30.0) -> dict:
+    """POST to MetaZtech Link (GET when data is None). Returns its JSON; raises RuntimeError with a plain reason."""
+    url = f"http://127.0.0.1:{port}{path}"
+    if data is None:
+        req = urllib.request.Request(url)
+    else:
+        req = urllib.request.Request(url, json.dumps(data).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read() or b"{}")
+        except ValueError:
+            body = {"ok": False, "error": f"Painter answered {e.code}"}
+    except (urllib.error.URLError, OSError) as e:
+        raise RuntimeError(f"Painter's MetaZtech Link did not answer on port {port}: {e}") from e
+    if not body.get("ok"):
+        raise RuntimeError(body.get("error") or "Painter refused")
+    return body
+
+
+def painter_python_dir() -> Path:
+    """Documents\\Adobe\\Adobe Substance 3D Painter\\python (Documents may be moved, e.g. to OneDrive)."""
+    docs = None
+    if os.name == "nt":
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0:  # CSIDL_PERSONAL
+            docs = Path(buf.value)
+    docs = docs or Path.home() / "Documents"
+    return docs / "Adobe" / "Adobe Substance 3D Painter" / "python"
+
+
+def install_painter_plugin() -> Path:
+    """Copy the bundled MetaZtech Link into Painter's startup folder when it is missing or different."""
+    src = Path(__file__).with_name("painter_plugin") / PLUGIN_NAME
+    dest = painter_python_dir() / "startup" / PLUGIN_NAME
+    if not dest.is_file() or dest.read_bytes() != src.read_bytes():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+    return dest
+
+
+def painter_ports(sku: str) -> dict:
+    """The job's Painter ports, picked once and kept in the session file."""
+    s = read_session(sku)
+    if s.get("painter_link_port") and s.get("painter_bridge_port"):
+        return s
+    taken = {s.get("blender_port")}
+    link = pick_port(LINK_PORTS, taken)
+    bridge = pick_port(BRIDGE_PORTS, taken | {link})
+    return write_session(sku, painter_link_port=link, painter_bridge_port=bridge)
+
+
+def painter_running(sku: str) -> bool:
+    s = read_session(sku)
+    return pid_alive(s.get("painter_pid"), "Adobe Substance") and port_up(s.get("painter_link_port"))
+
+
+def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
+    if not Path(exe).is_file():
+        raise RuntimeError(f"Painter not found: {exe} (set it in MetaZtech Kit preferences)")
+    install_painter_plugin()
+    s = painter_ports(sku)
+    env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]))
+    args = [exe] + ([spp] if spp else [])
+    p = subprocess.Popen(args, env=env, close_fds=True)
+    write_session(sku, painter_pid=p.pid, painter_started=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    return p.pid
+
+
+# ---------- PureRef ----------
+
+def find_processes(exe_name: str, needle: str) -> list[int]:
+    """Pids of exe_name whose command line contains needle (case-insensitive)."""
+    if os.name != "nt":
+        return []
+    ps = ("$n = $env:MZ_NEEDLE.ToLower(); Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
+          "Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($n) } | "
+          "ForEach-Object { $_.ProcessId }" % exe_name)
+    out = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                         env=dict(os.environ, MZ_NEEDLE=needle), creationflags=CREATE_NO_WINDOW).stdout
+    return [int(x) for x in out.split() if x.isdigit()]
+
+
+def bring_to_front(pid: int) -> bool:
+    """Show and focus the first visible top-level window of pid."""
+    if os.name != "nt" or not pid:
+        return False
+    user32 = ctypes.windll.user32
+    found = []
+    proto = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def cb(hwnd, _):
+        owner = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, 4):  # no owner
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(proto(cb), 0)
+    if not found:
+        return False
+    if user32.IsIconic(found[0]):
+        user32.ShowWindow(found[0], 9)  # SW_RESTORE
+    return bool(user32.SetForegroundWindow(found[0]))
+
+
+# ---------- Claude Code ----------
+
+def claude_mcp_config(sku: str, blender_port: int | None, bridge_port: int, uvx: str, sp_mcp_python: str,
+                      sp_mcp_server: str) -> Path:
+    """A per-job MCP config: this Blender's port and this job's Painter bridge port only."""
+    servers = {}
+    if blender_port:
+        servers["blender"] = {"command": uvx, "args": ["--with", "mcp==1.*", "blender-mcp"],
+                              "env": {"BLENDER_PORT": str(blender_port)}}
+    if Path(sp_mcp_python).is_file() and Path(sp_mcp_server).is_file():
+        servers["substance-painter"] = {"command": sp_mcp_python, "args": [sp_mcp_server],
+                                        "env": {"SP_BRIDGE_PORT": str(bridge_port)}}
+    p = sessions_dir() / f"{sku}.mcp.json"
+    p.write_text(json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8")
+    return p
+
+
+def claude_title(sku: str) -> str:
+    return f"Claude - {sku}"
+
+
+def wt_args(folder: str, title: str, claude: str, mcp_config: Path) -> list[str]:
+    """Windows Terminal: new window, fixed title, started in folder, running Claude with the job's MCP config."""
+    esc = lambda t: str(t).replace(";", "\\;")  # wt splits its command line at ';'
+    return ["wt.exe", "-w", "new", "--title", esc(title), "--suppressApplicationTitle", "-d", esc(folder),
+            esc(claude), "--mcp-config", esc(mcp_config), "--strict-mcp-config"]
+
+
+def find_exe(*candidates: str) -> str:
+    for c in candidates:
+        if c and Path(os.path.expandvars(c)).is_file():
+            return os.path.expandvars(c)
+        found = c and shutil.which(c)
+        if found:
+            return found
+    return ""
+
+
+def newest_spp(folder: Path, sku: str) -> Path | None:
+    """The job's newest Painter project (autosaves don't count)."""
+    spps = [p for p in folder.glob("*.spp") if p.name.lower().startswith(sku.lower())
+            and "_autosave" not in p.name.lower()]
+    return max(spps, key=lambda p: p.stat().st_mtime) if spps else None

@@ -1,11 +1,11 @@
-"""MetaZtechKit Blender 4.5 Properties, Operators & Sidebar UI (N-Panel -> MetaZtech)."""
+"""MetaZtechKit Blender 5.2+ Properties, Operators & Sidebar UI (N-Panel -> MetaZtech)."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, StringProperty
 
 from .alignment import (
     GUIDES_COLLECTION,
@@ -14,12 +14,13 @@ from .alignment import (
     rotate_objects_z_90,
     scale_objects_to_target,
     snap_objects_to_mount,
+    to_object_mode,
     toggle_guides,
     use_inches,
 )
 from .captures import capture_bb_png, capture_df_png, capture_uv_png
 from .hygiene import clean_meshes, inspect_meshes
-from .spec_loader import apply_job_spec_to_scene, find_job_spec_for_context
+from .spec_loader import apply_job_spec_to_scene, current_job, find_job_spec_for_context
 from .validator import export_fbx_and_pack_zip, run_validator_v2
 
 
@@ -44,7 +45,6 @@ class MZKitProperties(bpy.types.PropertyGroup):
         ],
         default="Medium",
     )
-    poly_cap: IntProperty(name="Poly Cap", default=200000)
     mount_type: EnumProperty(
         name="Mount",
         items=[
@@ -59,10 +59,13 @@ class MZKitProperties(bpy.types.PropertyGroup):
     target_height_in: FloatProperty(name="H (in)", default=0.0, min=0.0, precision=2)
     sop_category: StringProperty(name="SOP Match", default="")
     sop_front_rule: StringProperty(name="Front +Z Rule", default="")
-    sop_style_summary: StringProperty(name="Style Rules", default="")
     lane_label: StringProperty(name="Lane", default="")
     dim_audit_status: StringProperty(name="Dim Audit", default="")
     spec_loaded: BoolProperty(default=False)
+    # What the last load filled in, to tell it apart from what the user typed or picked since
+    loaded_sku: StringProperty(default="")
+    loaded_dir: StringProperty(default="")
+    loaded_for: StringProperty(default="", description="Folder of the .blend at that time")
 
     last_overall: StringProperty(default="")
     last_summary: StringProperty(default="")
@@ -70,21 +73,10 @@ class MZKitProperties(bpy.types.PropertyGroup):
     checks: CollectionProperty(type=MZCheckItem)
 
 
-def _resolve_job_dir_and_sku(context: bpy.types.Context) -> tuple[Path, str]:
-    props = context.scene.mz_kit
-    sku = (props.sku_code or "").strip().upper()
-    if props.job_dir:
-        jdir = Path(bpy.path.abspath(props.job_dir))
-    elif bpy.data.filepath:
-        jdir = Path(bpy.data.filepath).resolve().parent
-    else:
-        default_root = Path(r"D:\SharedFolder\MetaZTech_Nitesh\Jobs")
-        if not default_root.exists():
-            default_root = Path.home() / "MetaZtech_Jobs"
-        jdir = default_root / (sku or "UNTITLED")
-    if not sku:
-        sku = jdir.name.upper()
-    return jdir, sku
+def _targets(context: bpy.types.Context) -> list[bpy.types.Object]:
+    """Target meshes for an operator. Mesh data can only be read and changed safely in Object Mode."""
+    to_object_mode(context)
+    return get_target_meshes(context)
 
 
 @persistent
@@ -124,7 +116,7 @@ class MZ_OT_snap_align(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        objs = get_target_meshes(context)
+        objs = _targets(context)
         res = snap_objects_to_mount(objs, context.scene.mz_kit.mount_type)
         if not res["ok"]:
             self.report({"ERROR"}, res["error"])
@@ -143,7 +135,7 @@ class MZ_OT_scale_to_target(bpy.types.Operator):
 
     def execute(self, context):
         p = context.scene.mz_kit
-        objs = get_target_meshes(context)
+        objs = _targets(context)
         res = scale_objects_to_target(
             objs, p.target_length_in, p.target_width_in, p.target_height_in, p.mount_type, uniform=self.uniform
         )
@@ -161,7 +153,7 @@ class MZ_OT_rotate_90_z(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        objs = get_target_meshes(context)
+        objs = _targets(context)
         res = rotate_objects_z_90(objs, context.scene.mz_kit.mount_type, degrees=90.0)
         if not res["ok"]:
             self.report({"ERROR"}, res["error"])
@@ -177,7 +169,7 @@ class MZ_OT_fix_thin_depth(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        objs = get_target_meshes(context)
+        objs = _targets(context)
         res = fix_thin_depth(objs, context.scene.mz_kit.mount_type)
         if not res["ok"]:
             self.report({"ERROR"}, res["error"])
@@ -204,7 +196,7 @@ class MZ_OT_clean_mesh(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        objs = get_target_meshes(context)
+        objs = _targets(context)
         if not objs:
             self.report({"ERROR"}, "No mesh objects found.")
             return {"CANCELLED"}
@@ -228,12 +220,12 @@ class MZ_OT_capture_sheet(bpy.types.Operator):
     )
 
     def execute(self, context):
-        objs = get_target_meshes(context)
+        objs = _targets(context)
         if not objs:
             self.report({"ERROR"}, "No target meshes found.")
             return {"CANCELLED"}
         use_inches(context.scene)
-        jdir, sku = _resolve_job_dir_and_sku(context)
+        jdir, sku = current_job(context)
         written = []
         if self.kind in ("BB", "ALL"):
             written.append(capture_bb_png(context, objs, jdir / f"{sku}_BB.png").name)
@@ -254,8 +246,8 @@ class MZ_OT_validate_v2(bpy.types.Operator):
 
     def execute(self, context):
         p = context.scene.mz_kit
-        objs = get_target_meshes(context)
-        jdir, sku = _resolve_job_dir_and_sku(context)
+        objs = _targets(context)
+        jdir, sku = current_job(context)
         target_in = (
             (p.target_length_in, p.target_width_in, p.target_height_in)
             if (p.target_length_in > 0 and p.target_width_in > 0 and p.target_height_in > 0)
@@ -294,12 +286,12 @@ class MZ_OT_export_and_pack(bpy.types.Operator):
     bl_description = "Export Maya-aligned <SKU>.fbx into <SKU>/ and pack <SKU>.zip with exactly named Textures/<SKU>_<Material>_<Map>.png"
 
     def execute(self, context):
-        objs = get_target_meshes(context)
+        objs = _targets(context)
         if not objs:
             self.report({"ERROR"}, "No target meshes found.")
             return {"CANCELLED"}
         use_inches(context.scene)
-        jdir, sku = _resolve_job_dir_and_sku(context)
+        jdir, sku = current_job(context)
         try:
             res = export_fbx_and_pack_zip(objs, jdir, sku)
         except ValueError as exc:
@@ -385,7 +377,7 @@ class MZ_PT_hygiene(bpy.types.Panel):
             box.label(text=f"Target Meshes: {len(objs)} ({objs[0].name})")
             p = context.scene.mz_kit
             cap = 400000 if p.complexity in ("Complex", "Super Complex-1") else 200000
-            tris = sum(sum(max(0, len(poly.vertices) - 2) for poly in o.data.polygons) for o in objs if o.data)
+            tris = sum(len(o.data.loops) - 2 * len(o.data.polygons) for o in objs)
             box.label(text=f"Base Tris: {tris:,} / {cap:,}", icon="MESH_DATA")
 
 
