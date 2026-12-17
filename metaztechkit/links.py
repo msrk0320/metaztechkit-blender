@@ -19,6 +19,7 @@ from pathlib import Path
 BLENDER_PORTS = range(9876, 9950)
 LINK_PORTS = range(27290, 27390)     # MetaZtech Link in Painter (never MadPlugin's 27190 or sp_bridge's 27182)
 BRIDGE_PORTS = range(27390, 27490)   # SP-MCP sp_bridge in Painter, for Claude
+MCP_PORTS = range(27490, 27590)      # substance-painter-mcp bridge, when that plugin is installed too
 CREATE_NO_WINDOW = 0x08000000
 PLUGIN_NAME = "metaztech_link.py"
 
@@ -179,7 +180,12 @@ def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
         raise RuntimeError(f"Painter not found: {exe} (set it in MetaZtech Kit preferences)")
     install_painter_plugin()
     s = painter_ports(sku)
-    env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]))
+    if not (port_free(s["painter_link_port"]) and port_free(s["painter_bridge_port"])):  # another job took them since
+        write_session(sku, painter_link_port=None, painter_bridge_port=None)
+        s = painter_ports(sku)
+    # substance-painter-mcp uses 60043 in every Painter unless told otherwise, so a second Painter can't start it
+    env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]),
+               SP_MCP_BRIDGE_PORT=str(pick_port(MCP_PORTS)))
     args = [exe] + ([spp] if spp else [])
     # Painter crashes (Qt WebEngine, 0x80000003) when it inherits C:\Windows\system32 as its working folder
     p = subprocess.Popen(args, env=env, cwd=str(Path(exe).parent), close_fds=True)
