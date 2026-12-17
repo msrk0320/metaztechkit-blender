@@ -10,8 +10,8 @@ license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Object", "Mesh", "Import-Export", "UV"]
 
 [permissions]
-files = "Read job_spec & textures; write captures, QA JSON, FBX, ZIP & the Painter link plugin"
-network = "Talk to this job's Painter and Claude Code on this PC (localhost only)"
+files = "Job files, captures, FBX, ZIP and the Painter link plugin"
+network = "Talk to this job's Painter and Claude on this PC"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.git/", "/*.zip"]
