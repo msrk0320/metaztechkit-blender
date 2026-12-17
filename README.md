@@ -2,6 +2,21 @@
 
 Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA captures (`_BB`, `_DF`, `_UV`), Validator v2 (19 checks + dual LP/HP GLB size probes), and FBX/ZIP packaging.
 
+## Shift+Q pie (3D View)
+
+| Slot | Tool |
+|---|---|
+| Left | **Painter**: opens the job's `.spp`; first time it starts Painter and sends the mesh as a new 4K project saved as `<SKU>.spp` |
+| Right | **Claude Code**: Windows Terminal in the `.blend`'s folder, connected only to this Blender and this job's Painter |
+| Bottom | **PureRef board** (`<SKU>.pur`) |
+| Top | **Job folder** |
+| Corners | **Send to Painter**, **Update Painter** (reload the mesh, paint kept), **Bake in Painter**, **Load Textures** (export with the `MetaExp 4 5 19` preset into `<SKU>\Textures` and connect them) |
+
+Each Blender moves the BlenderMCP server to its own free port (9876 and up) and gives the Painter it starts its own
+ports, so several jobs can run side by side. The ports and pids are kept in `%LOCALAPPDATA%\MetaZtech\sessions\<SKU>.json`,
+which Workbench's **Close job** uses. Painter needs the `metaztech_link.py` plugin, which the add-on copies into
+Painter's `python\startup` folder when it starts Painter. Paths and the export preset are in the add-on's preferences.
+
 ## 1-Click Install & Auto-Updates in Blender 5.2+
 
 1. Open Blender **Edit → Preferences → Get Extensions**.

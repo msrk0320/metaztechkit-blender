@@ -1,8 +1,8 @@
 schema_version = "1.0.1"
 id = "metaztechkit"
-version = "1.0.5"
+version = "1.1.0"
 name = "MetaZtech Kit"
-tagline = "MetaZtech alignment, guides, QA captures, validator & ZIP pack"
+tagline = "MetaZtech alignment, QA, ZIP pack, Painter & Claude pie"
 maintainer = "MadSrei"
 type = "add-on"
 blender_version_min = "5.2.0"
@@ -10,7 +10,8 @@ license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Object", "Mesh", "Import-Export", "UV"]
 
 [permissions]
-files = "Read job_spec & textures; write captures, QA JSON, FBX & ZIP"
+files = "Read job_spec & textures; write captures, QA JSON, FBX, ZIP & the Painter link plugin"
+network = "Talk to this job's Painter and Claude Code on this PC (localhost only)"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.git/", "/*.zip"]
