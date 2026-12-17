@@ -161,6 +161,13 @@ def _send_when_up(sku: str, mesh: str, spp: str, size: int, waited: float = 0.0)
 def _assign_blender_port():
     """Move BlenderMCP to a port no other Blender uses, so a Claude opened here only reaches this Blender."""
     srv = getattr(bpy.types, "blendermcp_server", None)
+    mcp = links.blendermcp_module()
+    if srv is None and mcp is not None:
+        # add-on enabled but its server not started yet: start it here
+        try:
+            srv = bpy.types.blendermcp_server = mcp.BlenderMCPServer(port=links.pick_port(links.BLENDER_PORTS))
+        except Exception as e:  # noqa: BLE001
+            _state["port_note"] = f"BlenderMCP did not start: {e}"
     if srv is None:
         _state["port_note"] = "BlenderMCP add-on not found: Claude can't control this Blender"
         return None
@@ -172,6 +179,8 @@ def _assign_blender_port():
         srv.start()
         _state["blender_port"] = port if srv.running else None
         _state["port_note"] = "" if srv.running else "BlenderMCP did not start"
+        if hasattr(bpy.context.scene, "blendermcp_server_running"):
+            bpy.context.scene.blendermcp_server_running = srv.running  # its own panel shows Connected
     except Exception as e:  # noqa: BLE001
         _state["port_note"] = f"BlenderMCP port: {e}"
     _note_open_file()

@@ -263,3 +263,14 @@ def newest_spp(folder: Path, sku: str) -> Path | None:
     spps = [p for p in folder.glob("*.spp") if p.name.lower().startswith(sku.lower())
             and "_autosave" not in p.name.lower()]
     return max(spps, key=lambda p: p.stat().st_mtime) if spps else None
+
+
+def blendermcp_module():
+    """The enabled "MCP for Blender" add-on's module, whatever file name it was installed under."""
+    import sys
+    import bpy
+    for name in bpy.context.preferences.addons.keys():
+        mod = sys.modules.get(name)
+        if mod is not None and hasattr(mod, "BlenderMCPServer"):
+            return mod
+    return None

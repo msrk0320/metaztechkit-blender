@@ -23,8 +23,7 @@ from . import links
 
 CREATE_NO_WINDOW = 0x08000000
 SP_MCP_ZIP = "https://codeload.github.com/msrk0320/SP-MCP/zip/refs/heads/madsrei"
-BLENDER_MCP_URL = "https://raw.githubusercontent.com/ahujasid/blender-mcp/main/addon.py"
-BLENDER_MCP_MODULE = "blender_mcp_addon"
+BLENDER_MCP_MODULE = "blender_mcp"  # the file name `blender-mcp install-addon` writes
 ITEMS = ("uv", "Blender MCP add-on", "SP-MCP", "SP-MCP Python", "Painter plugin")
 
 
@@ -32,12 +31,38 @@ def _expand(p: str) -> Path:
     return Path(os.path.expandvars(bpy.path.abspath(p)))
 
 
-def find_uv(prefs) -> str:
-    """uv.exe next to the uvx in preferences, in ~/.local/bin, or on PATH."""
-    for c in (_expand(prefs.uvx_exe).with_name("uv.exe"), Path(os.path.expandvars(r"%USERPROFILE%\.local\bin\uv.exe"))):
+def _find_tool(prefs, name: str) -> str:
+    """name.exe next to the uvx in preferences, in ~/.local/bin, or on PATH."""
+    places = [Path(os.path.expandvars(rf"%USERPROFILE%\.local\bin\{name}.exe"))]
+    if (prefs.uvx_exe or "").strip():
+        places.insert(0, _expand(prefs.uvx_exe).with_name(f"{name}.exe"))
+    for c in places:
         if c.is_file():
             return str(c)
-    return shutil.which("uv") or ""
+    return shutil.which(name) or ""
+
+
+def find_uv(prefs) -> str:
+    return _find_tool(prefs, "uv")
+
+
+def find_uvx(prefs) -> str:
+    return _find_tool(prefs, "uvx")
+
+
+def _bridge_up_to_date(prefs) -> bool:
+    """Every file of SP-MCP's sp_bridge plugin is in Painter, byte for byte."""
+    src = sp_dir(prefs) / "plugin" / "sp_bridge"
+    if not src.is_dir():
+        return False
+    dest = bridge_dest()
+    for f in src.rglob("*"):
+        if not f.is_file() or "__pycache__" in f.parts or f.suffix == ".pyc":
+            continue
+        d = dest / f.relative_to(src)
+        if not d.is_file() or d.read_bytes() != f.read_bytes():
+            return False
+    return True
 
 
 def sp_dir(prefs) -> Path:
@@ -53,15 +78,13 @@ def bridge_dest() -> Path:
 
 
 def check(prefs) -> dict[str, bool]:
-    src = sp_dir(prefs) / "plugin" / "sp_bridge" / "__init__.py"
-    dest = bridge_dest() / "__init__.py"
     return {
         "uv": bool(find_uv(prefs)),
-        "Blender MCP add-on": getattr(bpy.types, "blendermcp_server", None) is not None,
+        "Blender MCP add-on": links.blendermcp_module() is not None,
         "SP-MCP": (sp_dir(prefs) / "server" / "sp_mcp.py").is_file(),
         "SP-MCP Python": sp_python(prefs).is_file(),
         # the copy in Painter must be the same as SP-MCP's, which reads the per-job port
-        "Painter plugin": dest.is_file() and src.is_file() and dest.read_bytes() == src.read_bytes(),
+        "Painter plugin": _bridge_up_to_date(prefs),
     }
 
 
@@ -121,19 +144,22 @@ def install_bridge(prefs) -> str:
     return "copied into Painter (restart Painter; enable sp_bridge under Python if it is off)"
 
 
-def download_blender_mcp() -> str:
-    path = Path(tempfile.gettempdir()) / f"{BLENDER_MCP_MODULE}.py"
-    with urllib.request.urlopen(BLENDER_MCP_URL, timeout=60) as r:
-        path.write_bytes(r.read())
-    return str(path)
+def copy_blender_mcp(prefs, addons_dir: str) -> None:
+    """Let the blender-mcp server copy its own add-on, so the two always match."""
+    uvx = find_uvx(prefs)
+    if not uvx:
+        raise RuntimeError("uv is needed first")
+    _run([uvx, "blender-mcp", "install-addon", "--addons-dir", addons_dir])
 
 
-def enable_blender_mcp(path: str) -> str:
-    """Main thread only: install the downloaded add-on into this Blender and turn it on."""
-    bpy.ops.preferences.addon_install(filepath=path, overwrite=True)
+def enable_blender_mcp() -> str:
+    """Main thread only: turn on the copied add-on in this Blender."""
+    bpy.utils.refresh_script_paths()
     bpy.ops.preferences.addon_enable(module=BLENDER_MCP_MODULE)
     bpy.ops.wm.save_userpref()
-    return "installed and enabled (restart Blender so Claude gets this Blender's own port)"
+    from . import apps  # late import: apps imports this module
+    apps._assign_blender_port()
+    return "installed and started on this Blender's own port"
 
 
 def install_missing(prefs, missing: list[str], report, main_thread) -> None:
@@ -141,14 +167,21 @@ def install_missing(prefs, missing: list[str], report, main_thread) -> None:
     steps = {"uv": install_uv, "SP-MCP": install_sp_mcp, "SP-MCP Python": install_sp_python,
              "Painter plugin": install_bridge}
 
+    addons_dir = bpy.utils.user_resource("SCRIPTS", path="addons", create=True)
+
     def work():
         for item in ITEMS:
             if item not in missing:
                 continue
             try:
                 if item == "Blender MCP add-on":
-                    path = download_blender_mcp()
-                    main_thread(lambda p=path: report("Blender MCP add-on", enable_blender_mcp(p)))
+                    copy_blender_mcp(prefs, addons_dir)
+                    def enable():
+                        try:
+                            report("Blender MCP add-on", enable_blender_mcp())
+                        except Exception as e:  # noqa: BLE001 - shown to the user
+                            report("Blender MCP add-on", f"failed: {e}")
+                    main_thread(enable)
                 else:
                     report(item, steps[item](prefs))
             except Exception as e:  # noqa: BLE001 - shown to the user
