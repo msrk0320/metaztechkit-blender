@@ -226,6 +226,72 @@ class _ViewerServer(ThreadingHTTPServer):
 
 
 VIEWS = ("front", "back", "left", "right", "top", "three-quarter")
+RENDER_TIMEOUT = 45          # seconds one render may take
+RENDER_LIMIT = (20, 60)      # at most 20 renders a minute, so a looping caller can't flood the PC
+PAGE_ALIVE = 75              # a page that asked /state this many seconds ago is taken as still open
+OPEN_GAP = 10                # never open the viewer in the browser twice within this many seconds
+
+
+class _ProcessTree:
+    """Starts a program so that it and every process it starts can be ended together.
+
+    On Windows the program goes into a job object that ends all its processes when closed (and when Blender
+    exits or crashes). A browser starts several helper processes; ending only the first one leaves them running.
+    """
+
+    def __init__(self, args: list[str]):
+        self.job = None
+        if os.name == "nt":
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            self.job = k32.CreateJobObjectW(None, None)
+            if self.job:
+                info = (ctypes.c_byte * 144)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION (64-bit)
+                struct.pack_into("<I", info, 16, 0x2000)  # LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if not k32.SetInformationJobObject(ctypes.c_void_p(self.job), 9, info, len(info)):
+                    k32.CloseHandle(ctypes.c_void_p(self.job))
+                    self.job = None
+            # suspended until it is in the job, so no helper process can start outside it
+            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         creationflags=CREATE_NO_WINDOW | 0x4)  # 0x4 = CREATE_SUSPENDED
+            if self.job and not k32.AssignProcessToJobObject(ctypes.c_void_p(self.job),
+                                                             ctypes.c_void_p(int(self.proc._handle))):
+                k32.CloseHandle(ctypes.c_void_p(self.job))  # not in the job: end() falls back to taskkill /T
+                self.job = None
+            _resume(self.proc.pid)
+        else:
+            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=True)
+
+    def end(self) -> None:
+        if os.name == "nt":
+            if self.job:
+                ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(self.job), 1)
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self.job))
+                self.job = None
+            else:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True,
+                               creationflags=CREATE_NO_WINDOW)
+        else:
+            try:
+                os.killpg(self.proc.pid, 9)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def _resume(pid: int) -> None:
+    """Resume every thread of a process started with CREATE_SUSPENDED."""
+    ntdll = ctypes.windll.ntdll
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+    if h:
+        ntdll.NtResumeProcess(ctypes.c_void_p(h))
+        k32.CloseHandle(ctypes.c_void_p(h))
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
 
@@ -259,7 +325,10 @@ class GlbViewer:
         self.job, self.folder, self.sku = None, None, ""
         self.render_lock = threading.Lock()  # one headless browser at a time
         self.shot = None  # the render being waited for: its secret id, then its PNG
-        self.seen = 0.0  # when a page last asked for /state
+        self.seen = -1e9  # when a visible page (not a render) last asked for /state
+        self.opened = -1e9  # when the page was last opened in the browser
+        self.renders = []  # when recent renders started, for RENDER_LIMIT
+        self.browser = ""  # hidden browser for renders; found on first use
         self.server = None
 
     @property
@@ -290,7 +359,19 @@ class GlbViewer:
             self.server = None
 
     def page_open(self) -> bool:
-        return time.monotonic() - self.seen < 3
+        # A browser slows the timers of tabs in the background, so an open page may only ask once a minute
+        return time.monotonic() - self.seen < PAGE_ALIVE
+
+    def should_open(self, asked: bool) -> bool:
+        """Whether to open the page in the browser now. Never twice in OPEN_GAP seconds; never when a page is open,
+        unless the user asks again (asked) after OPEN_GAP, e.g. because they closed the tab."""
+        now = time.monotonic()
+        if now - self.opened < OPEN_GAP:
+            return False
+        if self.page_open() and not (asked and now - self.seen > 5):
+            return False
+        self.opened = now
+        return True
 
     def files(self) -> dict[str, Path]:
         paths = {k: self.folder / f"{self.sku}_{k}.glb" for k in ("HP", "LP")}
@@ -320,25 +401,44 @@ class GlbViewer:
         size = [int(w), int(h)]
         if not all(64 <= n <= 4096 for n in size):
             raise ValueError("w and h must be between 64 and 4096")
-        browser = find_exe(*(rf"%{d}%\{exe}" for exe in (r"Microsoft\Edge\Application\msedge.exe",
-                                                        r"Google\Chrome\Application\chrome.exe")
-                             for d in ("ProgramFiles(x86)", "ProgramFiles")))
-        if not browser:
+        if not self.browser:
+            self.browser = find_exe(*(rf"%{d}%\{exe}" for exe in (r"Microsoft\Edge\Application\msedge.exe",
+                                                                 r"Google\Chrome\Application\chrome.exe")
+                                      for d in ("ProgramFiles(x86)", "ProgramFiles")))
+        if not self.browser:
             raise ValueError("Microsoft Edge or Google Chrome is needed to render")
-        with self.render_lock, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
-            shot = self.shot = {"id": secrets.token_urlsafe(16), "done": threading.Event(), "png": b""}
-            q = urllib.parse.urlencode({"shot": shot["id"], "file": file, "view": view, "w": size[0], "h": size[1]})
-            p = subprocess.Popen([browser, "--headless=new", "--no-first-run", "--disable-extensions",
-                                  f"--user-data-dir={profile}", f"http://127.0.0.1:{self.port}/?{q}"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not self.render_lock.acquire(timeout=RENDER_TIMEOUT):
+            raise RuntimeError("Another render is still running. Wait for it, then ask again")
+        try:
+            now = time.monotonic()
+            self.renders = [t for t in self.renders if now - t < RENDER_LIMIT[1]]
+            if len(self.renders) >= RENDER_LIMIT[0]:
+                raise ValueError(f"Over {RENDER_LIMIT[0]} renders in {RENDER_LIMIT[1]} seconds. Wait a minute, "
+                                 "and render only the views you need")
+            self.renders.append(now)
+            profile = tempfile.mkdtemp(prefix="mz_render_")
             try:
-                shot["done"].wait(90)
+                shot = self.shot = {"id": secrets.token_urlsafe(16), "done": threading.Event(), "png": b""}
+                q = urllib.parse.urlencode({"shot": shot["id"], "file": file, "view": view, "w": size[0],
+                                            "h": size[1]})
+                tree = _ProcessTree([self.browser, "--headless=new", "--no-first-run", "--no-default-browser-check",
+                                     "--disable-extensions", "--disable-background-networking",
+                                     f"--user-data-dir={profile}", f"http://127.0.0.1:{self.port}/?{q}"])
+                try:
+                    shot["done"].wait(RENDER_TIMEOUT)
+                finally:
+                    self.shot = None
+                    tree.end()  # the browser and all its helper processes
             finally:
-                self.shot = None
-                p.kill()
-                p.wait()
+                for _ in range(20):  # a browser process can hold the profile for a moment after it ends
+                    shutil.rmtree(profile, ignore_errors=True)
+                    if not os.path.exists(profile):
+                        break
+                    time.sleep(0.25)
+        finally:
+            self.render_lock.release()
         if not shot["png"].startswith(b"\x89PNG"):
-            raise RuntimeError(shot["png"].decode("utf-8", "replace") or "The render took over 90 seconds")
+            raise RuntimeError(shot["png"].decode("utf-8", "replace") or f"The render took over {RENDER_TIMEOUT} seconds")
         return shot["png"]
 
     def color(self, image: str = "", box: str = "0,0,1,1") -> dict:
@@ -347,7 +447,7 @@ class GlbViewer:
             raise ValueError("image must be a file in the job folder")
         return average_color(path, tuple(float(v) for v in box.split(",")))
 
-    def answer(self, path: str, query: dict) -> tuple[str, bytes] | None:
+    def answer(self, path: str, query: dict, headless: bool = False) -> tuple[str, bytes] | None:
         """(content type, body) of a page address, None when there is no such page. ValueError: a wrong request."""
         if path == "/render":
             return "image/png", self.render(**{k: query[k] for k in ("file", "view", "w", "h") if k in query})
@@ -359,7 +459,8 @@ class GlbViewer:
         with self.lock:
             files = self.files()
             if path == "/state":
-                self.seen = time.monotonic()
+                if not headless:  # the hidden render browser is not a page the user has open
+                    self.seen = time.monotonic()
                 state = {k: {"name": p.name, "stamp": str(p.stat().st_mtime_ns)} for k, p in files.items()}
                 return "application/json", json.dumps({"sku": self.sku, "files": state}).encode()
             if path == "/info":
@@ -377,7 +478,8 @@ class GlbViewer:
             def do_GET(self):
                 url = urllib.parse.urlsplit(self.path)
                 try:
-                    found = viewer.answer(url.path, dict(urllib.parse.parse_qsl(url.query))) if self.ours() else None
+                    found = viewer.answer(url.path, dict(urllib.parse.parse_qsl(url.query)),
+                                          "Headless" in self.headers.get("User-Agent", "")) if self.ours() else None
                     self.reply(200, *found) if found else self.reply(404, "text/plain", b"Not found")
                 except ValueError as e:
                     self.reply(400, "text/plain; charset=utf-8", str(e).encode())
@@ -502,6 +604,10 @@ How to compare:
    On an error, run it without `-f -o` to read the reason.
 3. Look at the render and at the reference photo that shows the same side.
 4. Pick the same spot of the same material in both, away from highlights and shadows, and ask `/color` for each.
+
+Limits, to keep the PC responsive: one render at a time, at most {RENDER_LIMIT[0]} a minute, {RENDER_TIMEOUT} seconds
+each. Render only the views you need, one after another, never in parallel or in a loop. Never open the viewer page
+in a browser yourself (no `start`, `Start-Process` or `msedge` commands): the user opens it from Blender.
 
 Photos have their own lighting and white balance, so use the numbers for direction (lighter, warmer, more saturated)
 and to compare parts with each other, not as an exact target. Renders leave out the viewer's axis lines.

@@ -485,13 +485,16 @@ class MZ_OT_load_textures_folder(_JobOp, bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _show_glbs(folder: Path, sku: str, reuse: bool) -> None:
-    """Open the viewer page. With reuse, an open page is left to reload itself."""
+def _show_glbs(folder: Path, sku: str, asked: bool) -> bool:
+    """Open the viewer page in the browser, at most once: an open page reloads itself. asked: the Preview button.
+    Returns whether a browser tab was opened."""
     _note_blender(folder, sku)
     if not links.glb_viewer.files():
         raise RuntimeError(f"No {sku}_HP.glb yet. Use Export & Preview first")
-    if not (reuse and links.glb_viewer.page_open()):
-        webbrowser.open(f"http://127.0.0.1:{links.glb_viewer.port}/")
+    if not links.glb_viewer.should_open(asked):
+        return False
+    webbrowser.open(f"http://127.0.0.1:{links.glb_viewer.port}/")
+    return True
 
 
 class MZ_OT_export_glb(_JobOp, bpy.types.Operator):
@@ -511,7 +514,7 @@ class MZ_OT_export_glb(_JobOp, bpy.types.Operator):
                 raise RuntimeError("No target meshes found")
             hp, lp = export_glbs(objs, folder, sku, links.glb_viewer.lock)
             if self.preview:
-                _show_glbs(folder, sku, reuse=True)
+                _show_glbs(folder, sku, asked=False)
             big = hp > MAX_HP_GLB_MB or lp > MAX_LP_GLB_MB
             self.report({"WARNING" if big else "INFO"},
                         f"Exported {len(objs)} mesh(es): HP {hp:.1f} MB (max {MAX_HP_GLB_MB:.0f}), "
@@ -529,7 +532,9 @@ class MZ_OT_preview_glb(_JobOp, bpy.types.Operator):
     def execute(self, context):
         try:
             folder, sku, _ = _job(context)
-            _show_glbs(folder, sku, reuse=False)
+            if not _show_glbs(folder, sku, asked=True):
+                self.report({"INFO"}, "The viewer is already open in your browser. If you closed it, click Preview "
+                                      "again in 10 seconds")
         except Exception as e:  # noqa: BLE001
             return self.fail(e)
         return {"FINISHED"}
