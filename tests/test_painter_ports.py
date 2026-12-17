@@ -32,6 +32,7 @@ def listen(port):
 
 KEYS = ("MZ_LINK_PORT", "SP_BRIDGE_PORT", "SP_MCP_BRIDGE_PORT")
 real, links.subprocess.Popen = links.subprocess.Popen, _Popen
+os.environ["OCIO"] = r"C:\Blender\datafiles\colormanagement\config.ocio"  # Blender sets this for itself
 try:
     links.start_painter("JOB1", str(exe))
     links.start_painter("JOB1", str(exe))
@@ -44,4 +45,5 @@ assert not {envs[0][k] for k in KEYS} & {envs[2][k] for k in KEYS}
 assert len({envs[2][k] for k in KEYS}) == 3 and envs[2]["SP_MCP_BRIDGE_PORT"] != "60043"
 s = links.read_session("JOB1")
 assert [str(s["painter_link_port"]), str(s["painter_bridge_port"])] == [envs[2][k] for k in KEYS[:2]]
+assert all("OCIO" not in e for e in envs), "Painter must not get Blender's OCIO"
 print("ALL PORT TESTS PASSED")
