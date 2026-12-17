@@ -496,7 +496,7 @@ class MZ_OT_open_job_folder(_JobOp, bpy.types.Operator):
 
 
 class MZ_MT_pie(bpy.types.Menu):
-    """West Painter, East Claude Code, South PureRef, North job folder; the Painter tools in the corners."""
+    """West Painter, East Claude Code, South PureRef, North job folder. The Painter tools are in the sidebar."""
     bl_label = "MetaZtech"
 
     def draw(self, context):
@@ -508,10 +508,6 @@ class MZ_MT_pie(bpy.types.Menu):
         pie.operator("mz.open_claude", text="Claude Code", icon="CONSOLE")       # E
         pie.operator("mz.open_pureref", text="PureRef board", icon="IMAGE_REFERENCE")  # S
         pie.operator("mz.open_job_folder", text="Job folder", icon="FILE_FOLDER")  # N
-        pie.operator("mz.send_to_painter", icon="EXPORT")                        # NW
-        pie.operator("mz.update_painter", icon="FILE_REFRESH")                   # NE
-        pie.operator("mz.bake_in_painter", icon="RENDER_STILL")                  # SW
-        pie.operator("mz.load_textures", icon="TEXTURE")                         # SE
 
 
 class MZ_PT_apps(bpy.types.Panel):

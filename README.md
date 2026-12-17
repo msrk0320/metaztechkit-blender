@@ -10,7 +10,7 @@ Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA ca
 | Right | **Claude Code**: Windows Terminal in the `.blend`'s folder, connected only to this Blender and this job's Painter |
 | Bottom | **PureRef board** (`<SKU>.pur`) |
 | Top | **Job folder** |
-| Corners | **Send to Painter**, **Update Painter** (reload the mesh, paint kept), **Bake in Painter**, **Load Textures** (export with the `MetaExp 4 5 19` preset into `<SKU>\Textures` and connect them) |
+| Sidebar (MetaZtech > 6) | **Send to Painter**, **Update Painter** (reload the mesh, paint kept), **Bake in Painter**, **Load Textures** (export with the `MetaExp 4 5 19` preset into `<SKU>\Textures` and connect them) |
 
 Each Blender moves the BlenderMCP server to its own free port (9876 and up) and gives the Painter it starts its own
 ports, so several jobs can run side by side. The ports and pids are kept in `%LOCALAPPDATA%\MetaZtech\sessions\<SKU>.json`,
