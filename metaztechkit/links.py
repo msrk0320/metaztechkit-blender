@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -19,6 +20,7 @@ from pathlib import Path
 BLENDER_PORTS = range(9876, 9950)
 LINK_PORTS = range(27290, 27390)     # MetaZtech Link in Painter (never MadPlugin's 27190 or sp_bridge's 27182)
 BRIDGE_PORTS = range(27390, 27490)   # SP-MCP sp_bridge in Painter, for Claude
+MCP_PORTS = range(27490, 27590)      # substance-painter-mcp bridge, when that plugin is installed too
 CREATE_NO_WINDOW = 0x08000000
 PLUGIN_NAME = "metaztech_link.py"
 
@@ -168,12 +170,23 @@ def painter_running(sku: str) -> bool:
     return pid_alive(s.get("painter_pid"), "Adobe Substance") and port_up(s.get("painter_link_port"))
 
 
+def find_painter(preferred: str) -> str:
+    """The Painter set in preferences, else the usual install folders. Returns preferred when none exists."""
+    name = r"Adobe\Adobe Substance 3D Painter\Adobe Substance 3D Painter.exe"
+    return find_exe(preferred, rf"%ProgramFiles%\{name}", rf"C:\Tools\{name}") or preferred
+
+
 def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
     if not Path(exe).is_file():
         raise RuntimeError(f"Painter not found: {exe} (set it in MetaZtech Kit preferences)")
     install_painter_plugin()
     s = painter_ports(sku)
-    env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]))
+    if not (port_free(s["painter_link_port"]) and port_free(s["painter_bridge_port"])):  # another job took them since
+        write_session(sku, painter_link_port=None, painter_bridge_port=None)
+        s = painter_ports(sku)
+    # substance-painter-mcp uses 60043 in every Painter unless told otherwise, so a second Painter can't start it
+    env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]),
+               SP_MCP_BRIDGE_PORT=str(pick_port(MCP_PORTS)))
     args = [exe] + ([spp] if spp else [])
     # Painter crashes (Qt WebEngine, 0x80000003) when it inherits C:\Windows\system32 as its working folder
     p = subprocess.Popen(args, env=env, cwd=str(Path(exe).parent), close_fds=True)
@@ -242,11 +255,46 @@ def claude_title(sku: str) -> str:
     return f"Claude - {sku}"
 
 
-def wt_args(folder: str, title: str, claude: str, mcp_config: Path) -> list[str]:
-    """Windows Terminal: new window, fixed title, started in folder, running Claude with the job's MCP config."""
+def find_wt() -> str:
+    """Windows Terminal, also when the WindowsApps folder isn't on this Blender's PATH."""
+    return find_exe("wt.exe", r"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe")
+
+
+def claude_launcher(sku: str, claude: str, mcp_config: Path) -> Path:
+    """A per-job .cmd that runs Claude with the job's MCP config.
+
+    When the default Terminal profile runs as administrator, Windows Terminal restarts itself and passes the whole
+    command on as one quoted program name, so a command with arguments fails (0x80070002). A .cmd needs none.
+    """
+    esc = lambda t: str(t).replace("%", "%%")
+    p = sessions_dir() / f"{sku}.claude.cmd"
+    p.write_text(f'@chcp 65001 >nul\n@title {esc(claude_title(sku))}\n@"{esc(claude)}" --mcp-config "{esc(mcp_config)}" --strict-mcp-config\n',
+                 encoding="utf-8", newline="\r\n")
+    return p
+
+
+def terminal_runs_as_admin() -> bool:
+    """True when a Windows Terminal profile (or its defaults) has "Run this profile as Administrator" on."""
+    base = Path(os.environ.get("LOCALAPPDATA", ""))
+    for f in (*base.glob(r"Packages/Microsoft.WindowsTerminal*/LocalState/settings.json"),
+              base / "Microsoft" / "Windows Terminal" / "settings.json"):
+        try:
+            if re.search(r'"elevate"\s*:\s*true', f.read_text(encoding="utf-8")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def console_args(launcher: Path) -> list[str]:
+    """A plain console window with normal rights: Close job can't see or close a Claude that runs as administrator."""
+    return ["conhost.exe", "cmd.exe", "/c", str(launcher)]
+
+
+def wt_args(folder: str, title: str, launcher: Path, wt: str = "wt.exe") -> list[str]:
+    """Windows Terminal: new window, fixed title, started in folder, running the job's Claude launcher."""
     esc = lambda t: str(t).replace(";", "\\;")  # wt splits its command line at ';'
-    return ["wt.exe", "-w", "new", "--title", esc(title), "--suppressApplicationTitle", "-d", esc(folder),
-            esc(claude), "--mcp-config", esc(mcp_config), "--strict-mcp-config"]
+    return [wt, "-w", "new", "--title", esc(title), "--suppressApplicationTitle", "-d", esc(folder), esc(launcher)]
 
 
 def find_exe(*candidates: str) -> str:

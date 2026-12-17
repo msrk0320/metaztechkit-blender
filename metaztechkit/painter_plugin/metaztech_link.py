@@ -15,6 +15,7 @@ POST routes (JSON in, {"ok": bool, "error": text, ...} out):
 - /save         {}: save the open project.
 Project calls must run on Painter's main thread, so the HTTP thread hands each job to a Qt timer.
 """
+import importlib
 import json
 import os
 import queue
@@ -29,8 +30,9 @@ import substance_painter.logging as sp_log
 import substance_painter.project as project
 import substance_painter.textureset as sp_textureset
 import substance_painter.ui as ui
+import substance_painter_plugins
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 JOB_TIMEOUT_S = 600     # a 4K export of many texture sets takes a while
 MAX_BODY = 1 << 20
 POLL_MS = 250
@@ -51,8 +53,12 @@ def _port():
 
 
 def _message(text, error=False):
-    box = QtWidgets.QMessageBox.warning if error else QtWidgets.QMessageBox.information
-    box(ui.get_main_window(), TITLE, text)
+    """A message that doesn't wait for OK: a waiting one inside a Painter event keeps Painter busy until it is closed."""
+    icon = QtWidgets.QMessageBox.Warning if error else QtWidgets.QMessageBox.Information
+    box = QtWidgets.QMessageBox(icon, TITLE, text, QtWidgets.QMessageBox.Ok, ui.get_main_window())
+    box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+    box.setModal(False)
+    box.show()
 
 
 def _show_window():
@@ -345,6 +351,14 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def _start_sp_bridge():
+    """Turn on SP-MCP's bridge for this job's Claude; Painter leaves it off until it is ticked in the Python menu."""
+    try:
+        substance_painter_plugins.start_plugin(importlib.import_module("sp_bridge"))
+    except Exception as e:
+        sp_log.warning("MetaZtech Link: Claude can't reach this Painter, sp_bridge did not start: %s" % e)
+
+
 def start_plugin():
     global _server, _timer
     port = _port()
@@ -359,6 +373,8 @@ def start_plugin():
         sp_log.warning("MetaZtech Link not started; port %d is taken: %s" % (port, e))
         return
     threading.Thread(target=_server.serve_forever, daemon=True).start()
+    if os.environ.get("SP_BRIDGE_PORT"):
+        QtCore.QTimer.singleShot(2000, _start_sp_bridge)  # after Painter has loaded its own plugins
     sp_log.info("MetaZtech Link %s listening on 127.0.0.1:%d" % (VERSION, port))
 
 
