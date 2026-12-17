@@ -7,7 +7,7 @@
       "id": "metaztechkit",
       "name": "MetaZtech Kit",
       "tagline": "MetaZtech alignment, QA, ZIP pack, Painter & Claude pie",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "type": "add-on",
       "maintainer": "MadSrei",
       "license": [
@@ -15,7 +15,7 @@
       ],
       "blender_version_min": "5.2.0",
       "permissions": {
-        "files": "Job files, captures, FBX, ZIP and the Painter link plugin",
+        "files": "Job files, captures, FBX, ZIP, Painter link plugin and preset",
         "network": "Talk to this job's Painter and Claude on this PC"
       },
       "tags": [
@@ -24,9 +24,9 @@
         "Import-Export",
         "UV"
       ],
-      "archive_url": "./metaztechkit-1.2.5.zip",
-      "archive_size": 49561,
-      "archive_hash": "sha256:bd75bde236618de8bd950458be4a054f87c7cfa21ad9bd41c5ae5e4cd8e6b2e6"
+      "archive_url": "./metaztechkit-1.2.6.zip",
+      "archive_size": 51202,
+      "archive_hash": "sha256:a4a1da3689c0aeaa9842a7a2443cfcfdb16c41fcd65ffc3cae2c4053bd415c5c"
     }
   ]
 }
