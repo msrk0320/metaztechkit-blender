@@ -23,6 +23,8 @@ VALID_POT_SIZES = {256, 512, 1024, 2048, 4096}
 MAX_FBX_MB = 10.0
 MAX_LP_GLB_MB = 15.0
 MAX_HP_GLB_MB = 50.0
+HP_TEXTURE_PX = 4096
+LP_TEXTURE_PX = 2048
 LEFT_OUT_HELP = "Show and select them, or turn on 'Disable in Viewports' for meshes that are not part of the product."
 
 
@@ -60,11 +62,9 @@ def _only_selected(objs: list[bpy.types.Object]):
         bpy.context.view_layer.objects.active = old_active
 
 
-def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str) -> tuple[float | None, float | None, str]:
-    """Export temporary local HP GLB (raw PNGs <= 50 MB) and LP GLB (WebP + Draco <= 15 MB)."""
-    if not objs:
-        return None, None, "No target meshes"
-
+@contextmanager
+def _textures_connected(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str):
+    """Connect <SKU>/Textures to materials that have no image yet, then put the materials back as they were."""
     temp_nodes = []
     cut_links = []  # the user's own links that the temporary textures replace
 
@@ -110,33 +110,7 @@ def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | 
                             nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
                         else:
                             nt.links.new(node.outputs["Color"], bsdf.inputs[inp_name])
-
-        with _only_selected(objs), tempfile.TemporaryDirectory() as td:
-            hp_path = Path(td) / f"{sku}_hp.glb"
-            lp_path = Path(td) / f"{sku}_lp.glb"
-            bpy.ops.export_scene.gltf(
-                filepath=str(hp_path),
-                export_format="GLB",
-                use_selection=True,
-                export_apply=True,
-                export_materials="EXPORT",
-                export_image_format="AUTO",
-            )
-            bpy.ops.export_scene.gltf(
-                filepath=str(lp_path),
-                export_format="GLB",
-                use_selection=True,
-                export_apply=True,
-                export_materials="EXPORT",
-                export_image_format="WEBP",
-                export_image_quality=80,
-                export_draco_mesh_compression_enable=True,
-            )
-            hp_mb = round(hp_path.stat().st_size / (1024 * 1024), 2) if hp_path.exists() else None
-            lp_mb = round(lp_path.stat().st_size / (1024 * 1024), 2) if lp_path.exists() else None
-            return hp_mb, lp_mb, "OK"
-    except Exception as exc:
-        return None, None, str(exc)
+        yield
     finally:
         for nt, node in reversed(temp_nodes):
             try:
@@ -145,6 +119,99 @@ def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | 
                 pass
         for nt, src, dest in cut_links:
             nt.links.new(src, dest)
+
+
+def _export_glb(path: Path, **options) -> None:
+    """The selected meshes as a GLB, set up like the CMS makes its own."""
+    bpy.ops.export_scene.gltf(
+        filepath=str(path),
+        export_format="GLB",
+        use_selection=True,
+        export_apply=True,
+        export_materials="EXPORT",
+        **options,
+    )
+
+
+def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str) -> tuple[float | None, float | None, str]:
+    """Export temporary local HP GLB (raw PNGs <= 50 MB) and LP GLB (WebP + Draco <= 15 MB)."""
+    if not objs:
+        return None, None, "No target meshes"
+
+    try:
+        with _textures_connected(objs, textures_dir, sku), _only_selected(objs), tempfile.TemporaryDirectory() as td:
+            hp_path = Path(td) / f"{sku}_hp.glb"
+            lp_path = Path(td) / f"{sku}_lp.glb"
+            _export_glb(hp_path, export_image_format="AUTO")
+            _export_glb(lp_path, export_image_format="WEBP", export_image_quality=80,
+                        export_draco_mesh_compression_enable=True)
+            hp_mb = round(hp_path.stat().st_size / (1024 * 1024), 2) if hp_path.exists() else None
+            lp_mb = round(lp_path.stat().st_size / (1024 * 1024), 2) if lp_path.exists() else None
+            return hp_mb, lp_mb, "OK"
+    except Exception as exc:
+        return None, None, str(exc)
+
+
+def _shrink_image(data: bytes, max_px: int) -> bytes:
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "image"
+        path.write_bytes(data)
+        img = bpy.data.images.load(str(path))
+        try:
+            w, h = img.size
+            if max(w, h) <= max_px:
+                return data
+            k = max_px / max(w, h)
+            img.scale(max(1, round(w * k)), max(1, round(h * k)))
+            img.save()
+            return path.read_bytes()
+        finally:
+            bpy.data.images.remove(img)
+
+
+def _cms_glb(src: Path, dest: Path, max_px: int) -> None:
+    """Copy a GLB the way the CMS makes it: every material double-sided, textures at most max_px."""
+    data = src.read_bytes()
+    n = struct.unpack_from("<I", data, 12)[0]
+    doc, blob = json.loads(data[20:20 + n]), data[28 + n:]
+    for m in doc.get("materials", []):
+        m["doubleSided"] = True
+    images = {i["bufferView"] for i in doc.get("images", [])}
+    out = bytearray()
+    for i, view in enumerate(doc["bufferViews"]):
+        at = view.get("byteOffset", 0)
+        part = blob[at:at + view["byteLength"]]
+        if i in images:
+            part = _shrink_image(part, max_px)
+        view["byteOffset"], view["byteLength"] = len(out), len(part)
+        out += part + b"\0" * (-len(part) % 4)
+    doc["buffers"][0]["byteLength"] = len(out)
+    head = json.dumps(doc, separators=(",", ":")).encode()
+    head += b" " * (-len(head) % 4)
+    dest.write_bytes(struct.pack("<4sII", b"glTF", 2, 28 + len(head) + len(out))
+                     + struct.pack("<I4s", len(head), b"JSON") + head
+                     + struct.pack("<I4s", len(out), b"BIN\0") + out)
+
+
+def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> tuple[float, float]:
+    """Write <SKU>/<SKU>_HP.glb (4K textures at most) and _LP.glb (same mesh, 2K textures), like the CMS's own pair.
+
+    AO is not in them, as in the CMS's GLBs: the exporter takes BaseColor alone from the AO Multiply node.
+    Holds `lock` while swapping the files in, so the viewer never reads half a pair. Returns both sizes in MB.
+    """
+    deliv_dir = job_dir / sku
+    deliv_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=deliv_dir) as td:
+        hp, lp = Path(td) / f"{sku}_HP.glb", Path(td) / f"{sku}_LP.glb"
+        with _textures_connected(objs, deliv_dir / "Textures", sku), _only_selected(objs):
+            _export_glb(hp, export_image_format="AUTO")
+        _cms_glb(hp, lp, LP_TEXTURE_PX)
+        _cms_glb(hp, hp, HP_TEXTURE_PX)
+        sizes = tuple(p.stat().st_size / (1024 * 1024) for p in (hp, lp))
+        with lock:
+            for p in (hp, lp):
+                p.replace(deliv_dir / p.name)
+    return sizes
 
 
 def _pack_info(zip_path: Path) -> dict:
