@@ -187,6 +187,8 @@ def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
     # substance-painter-mcp uses 60043 in every Painter unless told otherwise, so a second Painter can't start it
     env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]),
                SP_MCP_BRIDGE_PORT=str(pick_port(MCP_PORTS)))
+    # Blender sets OCIO to its own colour config; Painter would use it for new projects instead of its default
+    env.pop("OCIO", None)
     args = [exe] + ([spp] if spp else [])
     # Painter crashes (Qt WebEngine, 0x80000003) when it inherits C:\Windows\system32 as its working folder
     p = subprocess.Popen(args, env=env, cwd=str(Path(exe).parent), close_fds=True)
