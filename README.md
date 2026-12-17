@@ -17,6 +17,7 @@ Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA ca
 - **Export & Preview** writes `<SKU>\<SKU>_HP.glb` (up to 4K textures) and `<SKU>_LP.glb` (same mesh, 2K textures), then opens them in the browser with the lighting of the CMS's 3JS tab. It exports the selected meshes, or the whole product when nothing is selected.
 - **Preview** opens the GLBs that are already there.
 - The page reloads by itself after every export, switches between HP and LP, and says when AO won't show.
+- **Claude Code** opened from the pie knows this viewer: it can render views, list the reference images and measure colours in both (`/info`, `/render`, `/color`). Rendering needs Microsoft Edge or Chrome.
 - Each Blender serves its own page on its own port (27590 and up), to this PC only.
 
 `metaztechkit/viewer.html` is built from three.js, three-stdlib (both MIT) and Google model-viewer's `neutral.hdr` (Apache-2.0).

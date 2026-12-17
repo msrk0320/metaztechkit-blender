@@ -24,7 +24,7 @@ wt = touch(td / "Local" / "Microsoft" / "WindowsApps" / "wt.exe")
 assert links.find_wt() == wt
 
 # wt gets one program and no arguments: an administrator profile would quote them into the program name
-cmd = links.claude_launcher("SKU1", r"C:\a b\claude.exe", td / "c.json")
+cmd = links.claude_launcher("SKU1", r"C:\a b\claude.exe", td / "c.json", td / "notes.md")
 args = links.wt_args("F:\\job", "t", cmd, wt)
 assert args[0] == wt and args[-2:] == ["F:\\job", str(cmd)]
 assert f'"C:\\a b\\claude.exe" --mcp-config "{td / "c.json"}" --strict-mcp-config' in cmd.read_text(encoding="utf-8")

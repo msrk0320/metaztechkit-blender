@@ -10,11 +10,15 @@ import json
 import os
 import re
 import shutil
+import secrets
 import socket
+import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -221,12 +225,40 @@ class _ViewerServer(ThreadingHTTPServer):
     allow_reuse_address = False  # on Windows it would let two Blenders share one port
 
 
+VIEWS = ("front", "back", "left", "right", "top", "three-quarter")
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def average_color(path: Path, box: tuple[float, ...]) -> dict:
+    """Average sRGB colour of part of an image. box is left, top, right, bottom as fractions of its size."""
+    import OpenImageIO as oiio  # comes with Blender; unlike bpy it may be used off the main thread
+    src = oiio.ImageInput.open(str(path))
+    if not src:
+        raise ValueError(f"Can't read {path.name}")
+    try:
+        px = src.read_image("uint8")
+    finally:
+        src.close()
+    h, w = px.shape[:2]
+    x0, y0, x1, y1 = (round(v * n) for v, n in zip(box, (w, h, w, h)))
+    if len(box) != 4 or not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        raise ValueError("box must be left,top,right,bottom between 0 and 1")
+    part = px[y0:y1, x0:x1].reshape(-1, px.shape[2])
+    rgb = [round(float(c)) for c in (part[:, :3] if px.shape[2] >= 3 else part[:, [0, 0, 0]]).mean(axis=0)]
+    return {"rgb": rgb, "hex": "#%02x%02x%02x" % tuple(rgb), "image_size": [w, h]}
+
+
 class GlbViewer:
-    """Serves viewer.html and one job's GLBs to this PC only. The page asks /state for changes and reloads itself."""
+    """Serves viewer.html and one job's GLBs to this PC only. The page asks /state for changes and reloads itself.
+
+    Claude Code uses /info, /render and /color to compare the model with the references (claude_notes).
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.folder, self.sku = None, ""
+        self.job, self.folder, self.sku = None, None, ""
+        self.render_lock = threading.Lock()  # one headless browser at a time
+        self.shot = None  # the render being waited for: its secret id, then its PNG
         self.seen = 0.0  # when a page last asked for /state
         self.server = None
 
@@ -234,9 +266,9 @@ class GlbViewer:
     def port(self) -> int | None:
         return self.server.server_port if self.server else None
 
-    def show(self, folder: Path, sku: str) -> str:
+    def show(self, job: Path, sku: str) -> str:
         """Serve this job's GLBs, starting the server the first time. Returns the page's address."""
-        self.folder, self.sku = Path(folder), sku
+        self.job, self.folder, self.sku = Path(job), Path(job) / sku, sku
         if not self.server:
             self.server = self._listen()
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -264,8 +296,64 @@ class GlbViewer:
         paths = {k: self.folder / f"{self.sku}_{k}.glb" for k in ("HP", "LP")}
         return {k: p for k, p in paths.items() if p.is_file()}
 
-    def answer(self, path: str) -> tuple[str, bytes] | None:
-        """(content type, body) of a page address, None when there is no such page."""
+    def info(self) -> dict:
+        """What there is to compare: GLBs with their materials and textures, and the reference images."""
+        glbs = {}
+        for k, p in self.files().items():
+            with p.open("rb") as f:
+                doc = json.loads(f.read(struct.unpack("<I", f.read(20)[12:16])[0]))
+            mats = doc.get("materials", [])
+            glbs[k] = {"path": str(p), "mb": round(p.stat().st_size / 1048576, 2),
+                       "materials": [m.get("name") for m in mats],
+                       "textures": [i.get("name") for i in doc.get("images", [])],
+                       "ao_map": any("occlusionTexture" in m for m in mats)}
+        refs = sorted(str(p) for p in (self.job / "Reference").rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES)
+        return {"sku": self.sku, "port": self.port, "job": str(self.job), "views": VIEWS, "glbs": glbs,
+                "references": refs}
+
+    def render(self, file: str = "HP", view: str = "front", w: str = "1000", h: str = "1000") -> bytes:
+        """PNG of a GLB, drawn by viewer.html in a hidden browser window, so it looks the same as the page."""
+        if file not in self.files():
+            raise ValueError(f"No {self.sku}_{file}.glb. Export it in Blender first: bpy.ops.mz.export_glb()")
+        if view not in VIEWS:
+            raise ValueError(f"view must be one of: {', '.join(VIEWS)}")
+        size = [int(w), int(h)]
+        if not all(64 <= n <= 4096 for n in size):
+            raise ValueError("w and h must be between 64 and 4096")
+        browser = find_exe(*(rf"%{d}%\{exe}" for exe in (r"Microsoft\Edge\Application\msedge.exe",
+                                                        r"Google\Chrome\Application\chrome.exe")
+                             for d in ("ProgramFiles(x86)", "ProgramFiles")))
+        if not browser:
+            raise ValueError("Microsoft Edge or Google Chrome is needed to render")
+        with self.render_lock, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+            shot = self.shot = {"id": secrets.token_urlsafe(16), "done": threading.Event(), "png": b""}
+            q = urllib.parse.urlencode({"shot": shot["id"], "file": file, "view": view, "w": size[0], "h": size[1]})
+            p = subprocess.Popen([browser, "--headless=new", "--no-first-run", "--disable-extensions",
+                                  f"--user-data-dir={profile}", f"http://127.0.0.1:{self.port}/?{q}"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                shot["done"].wait(90)
+            finally:
+                self.shot = None
+                p.kill()
+                p.wait()
+        if not shot["png"].startswith(b"\x89PNG"):
+            raise RuntimeError(shot["png"].decode("utf-8", "replace") or "The render took over 90 seconds")
+        return shot["png"]
+
+    def color(self, image: str = "", box: str = "0,0,1,1") -> dict:
+        path = (self.job / image).resolve()
+        if not path.is_relative_to(self.job.resolve()) or not path.is_file():
+            raise ValueError("image must be a file in the job folder")
+        return average_color(path, tuple(float(v) for v in box.split(",")))
+
+    def answer(self, path: str, query: dict) -> tuple[str, bytes] | None:
+        """(content type, body) of a page address, None when there is no such page. ValueError: a wrong request."""
+        if path == "/render":
+            return "image/png", self.render(**{k: query[k] for k in ("file", "view", "w", "h") if k in query})
+        if path == "/color":
+            return "application/json", json.dumps(
+                self.color(**{k: query[k] for k in ("image", "box") if k in query})).encode()
         if path == "/":
             return "text/html; charset=utf-8", Path(__file__).with_name("viewer.html").read_bytes()
         with self.lock:
@@ -274,20 +362,40 @@ class GlbViewer:
                 self.seen = time.monotonic()
                 state = {k: {"name": p.name, "stamp": str(p.stat().st_mtime_ns)} for k, p in files.items()}
                 return "application/json", json.dumps({"sku": self.sku, "files": state}).encode()
+            if path == "/info":
+                return "application/json", json.dumps(self.info(), indent=1).encode()
             glb = files.get(path.removeprefix("/").removesuffix(".glb"))
             return ("model/gltf-binary", glb.read_bytes()) if glb else None
 
     def _handler(viewer):  # noqa: N805 - self is the request handler below
         class Handler(BaseHTTPRequestHandler):
+            def ours(self):
+                # Other web pages in the browser must not read the job's files or start renders
+                return (self.headers.get("Host") == f"127.0.0.1:{viewer.port}"
+                        and self.headers.get("Sec-Fetch-Site", "none") in ("none", "same-origin"))
+
             def do_GET(self):
-                # Only this address: a web page whose name points at 127.0.0.1 must not read the job's files
-                ours = self.headers.get("Host") == f"127.0.0.1:{viewer.port}"
-                found = viewer.answer(self.path.split("?")[0]) if ours else None
-                if not found:
-                    self.send_error(404)
+                url = urllib.parse.urlsplit(self.path)
+                try:
+                    found = viewer.answer(url.path, dict(urllib.parse.parse_qsl(url.query))) if self.ours() else None
+                    self.reply(200, *found) if found else self.reply(404, "text/plain", b"Not found")
+                except ValueError as e:
+                    self.reply(400, "text/plain; charset=utf-8", str(e).encode())
+                except (OSError, RuntimeError) as e:
+                    self.reply(500, "text/plain; charset=utf-8", str(e).encode())
+
+            def do_POST(self):
+                """The hidden browser hands in its render (or why it failed)."""
+                shot, size = viewer.shot, int(self.headers.get("Content-Length") or 0)
+                if not (self.ours() and shot and self.path == f"/shot/{shot['id']}" and size < 2 ** 27):
+                    self.reply(404, "text/plain", b"Not found")
                     return
-                kind, body = found
-                self.send_response(200)
+                shot["png"] = self.rfile.read(size)
+                self.reply(200, "text/plain", b"ok")
+                shot["done"].set()
+
+            def reply(self, code, kind, body):
+                self.send_response(code)
                 self.send_header("Content-Type", kind)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
@@ -372,7 +480,36 @@ def find_wt() -> str:
     return find_exe("wt.exe", r"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe")
 
 
-def claude_launcher(sku: str, claude: str, mcp_config: Path) -> Path:
+def claude_notes(sku: str) -> Path:
+    """What the job's Claude is told about the GLB viewer. The port is read when used: a restarted Blender gets another."""
+    p = sessions_dir() / f"{sku}.claude.md"
+    p.write_text(f"""# GLB viewer of {sku}
+
+This job's Blender serves its exported GLBs over HTTP, lit exactly like the CMS's 3JS tab that QA looks at. Use it to
+compare the model with the reference photos (colour, roughness, pattern, shape, logos).
+
+Address: http://127.0.0.1:PORT, where PORT is `viewer_port` in `{session_path(sku)}`. Read it each time.
+
+- `GET /info`: JSON with the job folder, GLB paths, materials, textures, AO, the view names and the reference images.
+- `GET /render?file=HP&view=front&w=1000&h=1000`: PNG. file is HP or LP. view is one of {", ".join(VIEWS)}.
+- `GET /color?image=PATH&box=LEFT,TOP,RIGHT,BOTTOM`: average sRGB colour of part of an image in the job folder.
+  PATH is relative to the job folder; box is in fractions of the image, 0 to 1, from the top left.
+
+How to compare:
+1. After a change in Blender, export again with the Blender MCP: `bpy.ops.mz.export_glb()`. It writes both GLBs.
+2. Save renders in the job's `Renders` folder, for example
+   `curl.exe -f --create-dirs -o "<job>/Renders/front.png" "http://127.0.0.1:PORT/render?view=front"`.
+   On an error, run it without `-f -o` to read the reason.
+3. Look at the render and at the reference photo that shows the same side.
+4. Pick the same spot of the same material in both, away from highlights and shadows, and ask `/color` for each.
+
+Photos have their own lighting and white balance, so use the numbers for direction (lighter, warmer, more saturated)
+and to compare parts with each other, not as an exact target. Renders leave out the viewer's axis lines.
+""", encoding="utf-8")
+    return p
+
+
+def claude_launcher(sku: str, claude: str, mcp_config: Path, notes: Path) -> Path:
     """A per-job .cmd that runs Claude with the job's MCP config.
 
     When the default Terminal profile runs as administrator, Windows Terminal restarts itself and passes the whole
@@ -380,7 +517,8 @@ def claude_launcher(sku: str, claude: str, mcp_config: Path) -> Path:
     """
     esc = lambda t: str(t).replace("%", "%%")
     p = sessions_dir() / f"{sku}.claude.cmd"
-    p.write_text(f'@chcp 65001 >nul\n@title {esc(claude_title(sku))}\n@"{esc(claude)}" --mcp-config "{esc(mcp_config)}" --strict-mcp-config\n',
+    p.write_text(f'@chcp 65001 >nul\n@title {esc(claude_title(sku))}\n@"{esc(claude)}" --mcp-config "{esc(mcp_config)}" --strict-mcp-config '
+                 f'--append-system-prompt-file "{esc(notes)}"\n',
                  encoding="utf-8", newline="\r\n")
     return p
 

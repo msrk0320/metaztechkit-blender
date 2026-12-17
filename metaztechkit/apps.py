@@ -114,9 +114,10 @@ def _job(context):
     return Path(folder), sku.upper(), Path(bpy.data.filepath).parent
 
 
-def _note_blender(sku: str) -> None:
+def _note_blender(folder: Path, sku: str) -> None:
+    links.glb_viewer.show(folder, sku)
     links.write_session(sku, blender_pid=os.getpid(), blender_port=_state["blender_port"],
-                        blend=bpy.data.filepath)
+                        blend=bpy.data.filepath, viewer_port=links.glb_viewer.port)
 
 
 def _painter_mesh(context, folder: Path, sku: str) -> str:
@@ -198,7 +199,8 @@ def _note_open_file():
     if not bpy.data.filepath:
         return
     try:
-        _note_blender(current_job(bpy.context)[1].upper())
+        folder, sku = current_job(bpy.context)
+        _note_blender(Path(folder), sku.upper())
     except Exception:  # noqa: BLE001 - refreshed on the next action
         pass
 
@@ -256,7 +258,7 @@ class MZ_OT_open_painter(_JobOp, bpy.types.Operator):
     def execute(self, context):
         try:
             folder, sku, _ = _job(context)
-            _note_blender(sku)
+            _note_blender(folder, sku)
             spp = links.newest_spp(folder, sku)
             size = int(_prefs().texture_size)
             if links.painter_running(sku):
@@ -485,12 +487,11 @@ class MZ_OT_load_textures_folder(_JobOp, bpy.types.Operator):
 
 def _show_glbs(folder: Path, sku: str, reuse: bool) -> None:
     """Open the viewer page. With reuse, an open page is left to reload itself."""
-    url = links.glb_viewer.show(folder / sku, sku)
+    _note_blender(folder, sku)
     if not links.glb_viewer.files():
         raise RuntimeError(f"No {sku}_HP.glb yet. Use Export & Preview first")
-    links.write_session(sku, viewer_port=links.glb_viewer.port)
     if not (reuse and links.glb_viewer.page_open()):
-        webbrowser.open(url)
+        webbrowser.open(f"http://127.0.0.1:{links.glb_viewer.port}/")
 
 
 class MZ_OT_export_glb(_JobOp, bpy.types.Operator):
@@ -542,8 +543,8 @@ class MZ_OT_open_claude(_JobOp, bpy.types.Operator):
 
     def execute(self, context):
         try:
-            _, sku, blend_dir = _job(context)
-            _note_blender(sku)
+            folder, sku, blend_dir = _job(context)
+            _note_blender(folder, sku)
             title = links.claude_title(sku)
             cfg = links.sessions_dir() / f"{sku}.mcp.json"
             if cfg.is_file() and links.find_processes("claude.exe", str(cfg)):
@@ -559,7 +560,7 @@ class MZ_OT_open_claude(_JobOp, bpy.types.Operator):
             cfg = links.claude_mcp_config(sku, _state["blender_port"] if uvx else None, ports["painter_bridge_port"],
                                           uvx, str(sp_dir / ".venv" / "Scripts" / "python.exe"),
                                           str(sp_dir / "server" / "sp_mcp.py"))
-            launcher = links.claude_launcher(sku, claude, cfg)
+            launcher = links.claude_launcher(sku, claude, cfg, links.claude_notes(sku))
             wt = links.find_wt()
             if wt and not links.terminal_runs_as_admin():
                 subprocess.Popen(links.wt_args(str(blend_dir), title, launcher, wt), close_fds=True)

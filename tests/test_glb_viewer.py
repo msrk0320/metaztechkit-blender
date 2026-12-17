@@ -107,8 +107,47 @@ assert json.loads(get(url + "state")) != state, "the page sees the new export"
 bpy.ops.mz.preview_glb()
 assert len(opened) == 2
 
+def fails(address, code, text=b""):
+    try:
+        get(url + address)
+    except urllib.error.HTTPError as e:
+        body = e.read()
+        assert e.code == code and text in body, (address, e.code, body)
+        return
+    raise SystemExit(f"{address} must fail")
+
+
+# what Claude uses
+ref = job / "Reference" / "photo.png"
+ref.parent.mkdir()
+red = bpy.data.images.new("photo", 100, 50)
+red.pixels = [c for i in range(5000) for c in ((1, 0, 0, 1) if i % 100 < 50 else (0, 0, 1, 1))]
+red.filepath_raw, red.file_format = str(ref), "PNG"
+red.save()
+info = json.loads(get(url + "info"))
+assert info["references"] == [str(ref)] and info["glbs"]["HP"]["materials"] == ["Wood"], info
+assert json.loads(get(url + "color?image=Reference/photo.png&box=0,0,0.5,1"))["hex"] == "#ff0000"
+assert json.loads(get(url + "color?image=Reference/photo.png&box=0.5,0,1,1"))["hex"] == "#0000ff"
+fails("color?image=Reference/photo.png&box=0,0,2,1", 400, b"box")
+(td / "outside.png").write_bytes(ref.read_bytes())
+fails("color?image=../outside.png", 400, b"job folder")
+fails("render?view=inside", 400, b"three-quarter")
+fails("render?file=XX", 400, b"export_glb")
+fails("render?w=9", 400, b"64")
+for view in ("front", "three-quarter"):
+    png = urllib.request.urlopen(url + f"render?view={view}&w=300&h=200", timeout=120).read()
+    assert png[:4] == b"\x89PNG" and struct.unpack(">II", png[16:24]) == (300, 200)
+    (job / f"{view}.png").write_bytes(png)
+corner = json.loads(get(url + "color?image=front.png&box=0,0,0.05,0.05"))
+middle = json.loads(get(url + "color?image=front.png&box=0.45,0.45,0.55,0.55"))
+assert corner["hex"] == "#ffffff" and max(middle["rgb"]) < 250, (corner, middle)
+assert (job / "front.png").read_bytes() != (job / "three-quarter.png").read_bytes()
+
+launcher = links.claude_launcher(SKU, "claude.exe", job / "x.json", links.claude_notes(SKU)).read_text(encoding="utf-8")
+assert f'--append-system-prompt-file "{links.sessions_dir() / (SKU + ".claude.md")}"' in launcher, launcher
+
 other = links.GlbViewer()  # a second Blender
-assert other.show(job / SKU, SKU) != url
+assert other.show(job, SKU) != url
 other.stop()
 port = links.glb_viewer.port
 metaztechkit.unregister()
