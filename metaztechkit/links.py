@@ -175,7 +175,8 @@ def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
     s = painter_ports(sku)
     env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]))
     args = [exe] + ([spp] if spp else [])
-    p = subprocess.Popen(args, env=env, close_fds=True)
+    # Painter crashes (Qt WebEngine, 0x80000003) when it inherits C:\Windows\system32 as its working folder
+    p = subprocess.Popen(args, env=env, cwd=str(Path(exe).parent), close_fds=True)
     write_session(sku, painter_pid=p.pid, painter_started=time.strftime("%Y-%m-%dT%H:%M:%S"))
     return p.pid
 
@@ -259,9 +260,9 @@ def find_exe(*candidates: str) -> str:
 
 
 def newest_spp(folder: Path, sku: str) -> Path | None:
-    """The job's newest Painter project (autosaves don't count)."""
-    spps = [p for p in folder.glob("*.spp") if p.name.lower().startswith(sku.lower())
-            and "_autosave" not in p.name.lower()]
+    """The job's newest Painter project, in the job folder or its Substance Saves (autosaves don't count)."""
+    spps = [p for d in (folder, folder / "Substance Saves") for p in d.glob("*.spp")
+            if p.name.lower().startswith(sku.lower()) and "_autosave" not in p.name.lower()]
     return max(spps, key=lambda p: p.stat().st_mtime) if spps else None
 
 

@@ -6,7 +6,7 @@ Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA ca
 
 | Slot | Tool |
 |---|---|
-| Left | **Painter**: opens the job's `.spp`; first time it starts Painter and sends the mesh as a new 4K project saved as `<SKU>.spp` |
+| Left | **Painter**: opens the job's newest `.spp` (job folder or `Substance Saves`); first time it starts Painter and sends the mesh as a new 4K project saved as `<SKU>.spp` |
 | Right | **Claude Code**: Windows Terminal in the `.blend`'s folder, connected only to this Blender and this job's Painter |
 | Bottom | **PureRef board** (`<SKU>.pur`) |
 | Top | **Job folder** |

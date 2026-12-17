@@ -282,8 +282,9 @@ class MZ_OT_send_to_painter(_JobOp, bpy.types.Operator):
         try:
             folder, sku, _ = _job(context)
             spp = folder / f"{sku}.spp"
-            if spp.exists():
-                raise RuntimeError(f"{spp.name} already exists. Use Painter to open it, or Update Painter for a new mesh")
+            old = links.newest_spp(folder, sku)
+            if old:
+                raise RuntimeError(f"{old.name} already exists. Use Painter to open it, or Update Painter for a new mesh")
             mesh = _painter_mesh(context, folder, sku)
             size = int(_prefs().texture_size)
             if links.painter_running(sku):
