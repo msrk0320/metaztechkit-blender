@@ -7,7 +7,7 @@
       "id": "metaztechkit",
       "name": "MetaZtech Kit",
       "tagline": "MetaZtech alignment, QA, ZIP pack, Painter & Claude pie",
-      "version": "1.3.1",
+      "version": "1.3.3",
       "type": "add-on",
       "maintainer": "MadSrei",
       "license": [
@@ -24,9 +24,9 @@
         "Import-Export",
         "UV"
       ],
-      "archive_url": "./metaztechkit-1.3.1.zip",
-      "archive_size": 559467,
-      "archive_hash": "sha256:c2084e961c8de76fa927f1e552324f02369a2ea0342f512a03c47a73e558b48c"
+      "archive_url": "./metaztechkit-1.3.3.zip",
+      "archive_size": 561303,
+      "archive_hash": "sha256:9803bdee57cf1afc74426beb39767ca21bb3e1b2660bc589653160462f202557"
     }
   ]
 }
