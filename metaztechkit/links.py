@@ -228,7 +228,7 @@ class _ViewerServer(ThreadingHTTPServer):
 VIEWS = ("front", "back", "left", "right", "top", "three-quarter")
 RENDER_TIMEOUT = 45          # seconds one render may take
 RENDER_LIMIT = (20, 60)      # at most 20 renders a minute, so a looping caller can't flood the PC
-PAGE_ALIVE = 75              # a page that asked /state this many seconds ago is taken as still open
+PAGE_ALIVE = 75              # a page that asked /state this many seconds ago, and did not say bye, is still open
 OPEN_GAP = 10                # never open the viewer in the browser twice within this many seconds
 
 
@@ -252,8 +252,14 @@ class _ProcessTree:
                     k32.CloseHandle(ctypes.c_void_p(self.job))
                     self.job = None
             # suspended until it is in the job, so no helper process can start outside it
-            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         creationflags=CREATE_NO_WINDOW | 0x4)  # 0x4 = CREATE_SUSPENDED
+            try:
+                self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             creationflags=CREATE_NO_WINDOW | 0x4)  # 0x4 = CREATE_SUSPENDED
+            except BaseException:
+                if self.job:
+                    k32.CloseHandle(ctypes.c_void_p(self.job))
+                    self.job = None
+                raise
             if self.job and not k32.AssignProcessToJobObject(ctypes.c_void_p(self.job),
                                                              ctypes.c_void_p(int(self.proc._handle))):
                 k32.CloseHandle(ctypes.c_void_p(self.job))  # not in the job: end() falls back to taskkill /T
@@ -325,7 +331,7 @@ class GlbViewer:
         self.job, self.folder, self.sku = None, None, ""
         self.render_lock = threading.Lock()  # one headless browser at a time
         self.shot = None  # the render being waited for: its secret id, then its PNG
-        self.seen = -1e9  # when a visible page (not a render) last asked for /state
+        self.pages = {}  # visible pages (not renders) that are open: their id -> when they last asked for /state
         self.opened = -1e9  # when the page was last opened in the browser
         self.renders = []  # when recent renders started, for RENDER_LIMIT
         self.browser = ""  # hidden browser for renders; found on first use
@@ -359,16 +365,29 @@ class GlbViewer:
             self.server = None
 
     def page_open(self) -> bool:
-        # A browser slows the timers of tabs in the background, so an open page may only ask once a minute
-        return time.monotonic() - self.seen < PAGE_ALIVE
-
-    def should_open(self, asked: bool) -> bool:
-        """Whether to open the page in the browser now. Never twice in OPEN_GAP seconds; never when a page is open,
-        unless the user asks again (asked) after OPEN_GAP, e.g. because they closed the tab."""
+        """Whether a viewer page is open. A closing page says bye. A browser slows the timers of tabs in the
+        background, so an open page may only ask once a minute; a page silent for PAGE_ALIVE (the browser was
+        killed, so it could not say bye) is taken as closed."""
         now = time.monotonic()
-        if now - self.opened < OPEN_GAP:
-            return False
-        if self.page_open() and not (asked and now - self.seen > 5):
+        with self.lock:
+            self.pages = {k: t for k, t in self.pages.items() if now - t < PAGE_ALIVE}
+            return bool(self.pages)
+
+    def page_seen(self, page: str) -> None:
+        page = page[:40]
+        with self.lock:
+            if page in self.pages or len(self.pages) < 50:  # a bound, whatever asks
+                self.pages[page] = time.monotonic()
+
+    def page_closed(self, page: str) -> None:
+        with self.lock:
+            self.pages.pop(page[:40], None)
+
+    def should_open(self) -> bool:
+        """Whether to open the page in the browser now: never while a page is open (it reloads itself, even in
+        the background), and never twice in OPEN_GAP seconds."""
+        now = time.monotonic()
+        if now - self.opened < OPEN_GAP or self.page_open():
             return False
         self.opened = now
         return True
@@ -427,9 +446,9 @@ class GlbViewer:
                 try:
                     shot["done"].wait(RENDER_TIMEOUT)
                 finally:
-                    self.shot = None
                     tree.end()  # the browser and all its helper processes
             finally:
+                self.shot = None  # also when the browser could not start
                 for _ in range(20):  # a browser process can hold the profile for a moment after it ends
                     shutil.rmtree(profile, ignore_errors=True)
                     if not os.path.exists(profile):
@@ -456,11 +475,11 @@ class GlbViewer:
                 self.color(**{k: query[k] for k in ("image", "box") if k in query})).encode()
         if path == "/":
             return "text/html; charset=utf-8", Path(__file__).with_name("viewer.html").read_bytes()
+        if path == "/state" and not headless:  # the hidden render browser is not a page the user has open
+            self.page_seen(query.get("page", ""))
         with self.lock:
             files = self.files()
             if path == "/state":
-                if not headless:  # the hidden render browser is not a page the user has open
-                    self.seen = time.monotonic()
                 state = {k: {"name": p.name, "stamp": str(p.stat().st_mtime_ns)} for k, p in files.items()}
                 return "application/json", json.dumps({"sku": self.sku, "files": state}).encode()
             if path == "/info":
@@ -487,8 +506,13 @@ class GlbViewer:
                     self.reply(500, "text/plain; charset=utf-8", str(e).encode())
 
             def do_POST(self):
-                """The hidden browser hands in its render (or why it failed)."""
+                """The hidden browser hands in its render (or why it failed); a closing page says bye."""
                 shot, size = viewer.shot, int(self.headers.get("Content-Length") or 0)
+                url = urllib.parse.urlsplit(self.path)
+                if url.path == "/bye" and self.ours():
+                    viewer.page_closed(dict(urllib.parse.parse_qsl(url.query)).get("page", ""))
+                    self.reply(200, "text/plain", b"ok")
+                    return
                 if not (self.ours() and shot and self.path == f"/shot/{shot['id']}" and size < 2 ** 27):
                     self.reply(404, "text/plain", b"Not found")
                     return

@@ -39,8 +39,8 @@ def glb(path):
     return doc, [struct.unpack(">II", i[16:24]) for i in images], images
 
 
-def get(url, host=None):
-    req = urllib.request.Request(url, headers={"Host": host} if host else {})
+def get(url, host=None, data=None):
+    req = urllib.request.Request(url, data=data, headers={"Host": host} if host else {})
     with urllib.request.urlopen(req, timeout=5) as r:
         return r.read()
 
@@ -91,7 +91,7 @@ src = bpy.data.images.load(str(textures / f"{SKU}_Wood_BaseColor.png"))
 assert abs(img.pixels[0] - src.pixels[0]) < 0.003, "scaling down must not shift the colours"
 
 url = opened[0]
-state = json.loads(get(url + "state"))
+state = json.loads(get(url + "state?page=tab1"))  # the open page polls
 assert state["sku"] == SKU and set(state["files"]) == {"HP", "LP"}
 assert get(url + "HP.glb?1") == (job / SKU / f"{SKU}_HP.glb").read_bytes()
 assert b"<!doctype html>" in get(url)[:20]
@@ -103,11 +103,14 @@ for bad, host in (("../x", None), ("secret", None), ("state", "evil.example")):
         assert e.code == 404
 bpy.ops.mz.export_glb(preview=True)
 assert len(opened) == 1, "an open page reloads itself, no second tab"
-assert json.loads(get(url + "state")) != state, "the page sees the new export"
+assert json.loads(get(url + "state?page=tab1")) != state, "the page sees the new export"
 bpy.ops.mz.preview_glb()
 assert len(opened) == 1, "no second tab within OPEN_GAP"
 links.glb_viewer.opened -= links.OPEN_GAP + 1
-links.glb_viewer.seen -= 6
+links.glb_viewer.pages["tab1"] -= 60  # a tab in the background may ask only once a minute
+bpy.ops.mz.preview_glb()
+assert len(opened) == 1, "no second tab while the first is open in the background"
+assert get(url + "bye?page=tab1", data=b"") == b"ok"  # the tab was closed
 bpy.ops.mz.preview_glb()
 assert len(opened) == 2, "Preview opens the page again once the tab was closed"
 
