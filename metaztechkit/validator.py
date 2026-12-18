@@ -194,14 +194,15 @@ def _cms_glb(src: Path, dest: Path, max_px: int) -> None:
 
 
 def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> tuple[float, float]:
-    """Write <SKU>/<SKU>_HP.glb (4K textures at most) and _LP.glb (same mesh, 2K textures), like the CMS's own pair.
+    """Write <SKU>_HP.glb (4K textures at most) and _LP.glb (same mesh, 2K textures) in the job folder, like the
+    CMS's own pair. Not in <SKU>/, which must hold only the FBX and Textures/.
 
     AO is not in them, as in the CMS's GLBs: the exporter takes BaseColor alone from the AO Multiply node.
     Holds `lock` while swapping the files in, so the viewer never reads half a pair. Returns both sizes in MB.
     """
     deliv_dir = job_dir / sku
-    deliv_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=deliv_dir) as td:
+    job_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=job_dir) as td:
         hp, lp = Path(td) / f"{sku}_HP.glb", Path(td) / f"{sku}_LP.glb"
         with _textures_connected(objs, deliv_dir / "Textures", sku), _only_selected(objs):
             _export_glb(hp, export_image_format="AUTO")
@@ -210,7 +211,10 @@ def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> 
         sizes = tuple(p.stat().st_size / (1024 * 1024) for p in (hp, lp))
         with lock:
             for p in (hp, lp):
-                p.replace(deliv_dir / p.name)
+                p.replace(job_dir / p.name)
+                old = deliv_dir / p.name  # where 1.3.2 and older put them
+                if old.is_file():
+                    old.unlink()
     return sizes
 
 
@@ -255,6 +259,68 @@ def _check_zip(zip_path: Path, deliv_dir: Path, sku: str, materials: list[str], 
     if model != model_checksum(objs):
         return "WARN", f"The model changed after {sku}.zip was packed. Pack it again."
     return "PASS", f"{sku}.zip matches the model and the deliverable folder ({size})"
+
+
+def deliverable_extras(job_dir: Path, sku: str) -> list[Path]:
+    """Everything in <SKU>/ except <SKU>.fbx and Textures/, which the Deliverable Cleanliness check fails on."""
+    deliv_dir = Path(job_dir) / sku
+    if not deliv_dir.is_dir():
+        return []
+    allowed = {f"{sku}.fbx", "Textures"}
+    return sorted((p for p in deliv_dir.iterdir() if p.name not in allowed), key=lambda p: p.name)
+
+
+def _free_name(dest: Path) -> Path:
+    """dest, or 'name (1).ext', 'name (2).ext'... when something is already there."""
+    n = 1
+    out = dest
+    while out.exists():
+        out = dest.with_name(f"{dest.stem} ({n}){dest.suffix}")
+        n += 1
+    return out
+
+
+def move_deliverable_extras(job_dir: Path, sku: str) -> list[Path]:
+    """Move the extras out of <SKU>/ into the job folder itself, never overwriting. Returns where they went."""
+    moved = []
+    for src in deliverable_extras(job_dir, sku):
+        dest = _free_name(Path(job_dir) / src.name)
+        shutil.move(str(src), str(dest))
+        moved.append(dest)
+    return moved
+
+
+def _to_recycle_bin(path: Path) -> None:
+    """Send one file or folder to the Windows Recycle Bin, so a wrong click can be undone."""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                    ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+    FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 0x4, 0x10, 0x40, 0x400
+    op = SHFILEOPSTRUCTW(wFunc=FO_DELETE, pFrom=str(path.resolve()) + "\0",
+                         fFlags=FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI)
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if code or op.fAnyOperationsAborted or path.exists():
+        raise OSError(f"Could not send {path.name} to the Recycle Bin (code {code})")
+
+
+def delete_deliverable_extras(job_dir: Path, sku: str) -> list[str]:
+    """Remove the extras from <SKU>/. On Windows they go to the Recycle Bin. Returns their names."""
+    import sys
+    gone = []
+    for p in deliverable_extras(job_dir, sku):
+        if sys.platform == "win32":
+            _to_recycle_bin(p)
+        elif p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+        gone.append(p.name)
+    return gone
 
 
 def run_validator_v2(
@@ -319,9 +385,7 @@ def run_validator_v2(
 
     # 3. Deliverable Root Cleanliness
     if deliv_dir.exists():
-        entries = sorted(p.name for p in deliv_dir.iterdir())
-        allowed = {f"{sku}.fbx", "Textures"}
-        extra = [e for e in entries if e not in allowed]
+        extra = [p.name for p in deliverable_extras(job_dir, sku)]
         if extra:
             add("deliv_clean", "DELIVERABLE", "Deliverable Cleanliness", "FAIL", f"Unexpected items in {sku}/: {', '.join(extra)}")
         else:
@@ -620,14 +684,22 @@ def _job_texture_files(job_dir: Path, sku: str, mat_names: list[str]) -> dict[tu
 
 
 def _save_image_as_png(img: bpy.types.Image, dest: Path) -> None:
-    """Write a copy of the image as PNG without changing the user's image."""
-    tmp = img.copy()
+    """Write a copy of the image as PNG without changing the user's image.
+
+    Saves a copy of the image itself: Image.copy() of an image already read from disk has no pixels in
+    Blender 5.2 ("does not have any image data").
+    """
+    img.size[:]  # reads the file if it isn't yet
+    if not img.has_data:
+        where = bpy.path.abspath(img.filepath) if img.filepath else "inside the .blend"
+        raise ValueError(f"Blender can't read image '{img.name}' ({where}). The file is empty, damaged or not a "
+                         "real image. Export that map again, or delete the file.")
+    fmt = img.file_format
     try:
-        tmp.filepath_raw = str(dest)
-        tmp.file_format = "PNG"
-        tmp.save()
+        img.file_format = "PNG"
+        img.save(filepath=str(dest), save_copy=True)
     finally:
-        bpy.data.images.remove(tmp)
+        img.file_format = fmt
 
 
 def _place_texture(src: Path, dest: Path, rename: bool) -> None:
