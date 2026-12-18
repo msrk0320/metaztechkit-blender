@@ -257,6 +257,68 @@ def _check_zip(zip_path: Path, deliv_dir: Path, sku: str, materials: list[str], 
     return "PASS", f"{sku}.zip matches the model and the deliverable folder ({size})"
 
 
+def deliverable_extras(job_dir: Path, sku: str) -> list[Path]:
+    """Everything in <SKU>/ except <SKU>.fbx and Textures/, which the Deliverable Cleanliness check fails on."""
+    deliv_dir = Path(job_dir) / sku
+    if not deliv_dir.is_dir():
+        return []
+    allowed = {f"{sku}.fbx", "Textures"}
+    return sorted((p for p in deliv_dir.iterdir() if p.name not in allowed), key=lambda p: p.name)
+
+
+def _free_name(dest: Path) -> Path:
+    """dest, or 'name (1).ext', 'name (2).ext'... when something is already there."""
+    n = 1
+    out = dest
+    while out.exists():
+        out = dest.with_name(f"{dest.stem} ({n}){dest.suffix}")
+        n += 1
+    return out
+
+
+def move_deliverable_extras(job_dir: Path, sku: str) -> list[Path]:
+    """Move the extras out of <SKU>/ into the job folder itself, never overwriting. Returns where they went."""
+    moved = []
+    for src in deliverable_extras(job_dir, sku):
+        dest = _free_name(Path(job_dir) / src.name)
+        shutil.move(str(src), str(dest))
+        moved.append(dest)
+    return moved
+
+
+def _to_recycle_bin(path: Path) -> None:
+    """Send one file or folder to the Windows Recycle Bin, so a wrong click can be undone."""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                    ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+    FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 0x4, 0x10, 0x40, 0x400
+    op = SHFILEOPSTRUCTW(wFunc=FO_DELETE, pFrom=str(path.resolve()) + "\0",
+                         fFlags=FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI)
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if code or op.fAnyOperationsAborted or path.exists():
+        raise OSError(f"Could not send {path.name} to the Recycle Bin (code {code})")
+
+
+def delete_deliverable_extras(job_dir: Path, sku: str) -> list[str]:
+    """Remove the extras from <SKU>/. On Windows they go to the Recycle Bin. Returns their names."""
+    import sys
+    gone = []
+    for p in deliverable_extras(job_dir, sku):
+        if sys.platform == "win32":
+            _to_recycle_bin(p)
+        elif p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+        gone.append(p.name)
+    return gone
+
+
 def run_validator_v2(
     context: bpy.types.Context,
     objs: list[bpy.types.Object],
@@ -319,9 +381,7 @@ def run_validator_v2(
 
     # 3. Deliverable Root Cleanliness
     if deliv_dir.exists():
-        entries = sorted(p.name for p in deliv_dir.iterdir())
-        allowed = {f"{sku}.fbx", "Textures"}
-        extra = [e for e in entries if e not in allowed]
+        extra = [p.name for p in deliverable_extras(job_dir, sku)]
         if extra:
             add("deliv_clean", "DELIVERABLE", "Deliverable Cleanliness", "FAIL", f"Unexpected items in {sku}/: {', '.join(extra)}")
         else:
