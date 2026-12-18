@@ -59,4 +59,40 @@ try:
 finally:
     metaztechkit.unregister()
 print("PASS fix_deliverable operator updates the panel")
+
+
+# Pack ZIP: textures that are JPGs on disk, loaded already, packed, or unreadable
+from metaztechkit.validator import _place_texture, _save_image_as_png
+
+
+def jpg(path, colour=0.5):
+    img = bpy.data.images.new("tmp", 64, 64)
+    img.generated_color = (colour, colour, colour, 1)
+    img.filepath_raw, img.file_format = str(path), "JPEG"
+    img.save()
+    bpy.data.images.remove(img)
+    return path
+
+
+PNG = b"\x89PNG\r\n\x1a\n"
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    _place_texture(jpg(td / "a.jpg"), td / "a.png", rename=False)
+    assert (td / "a.png").read_bytes()[:8] == PNG
+    loaded = bpy.data.images.load(str(jpg(td / "b.jpg")))
+    loaded.size[:]  # already in memory, as in the open .blend: Image.copy() of it has no pixels
+    fmt, path = loaded.file_format, loaded.filepath
+    _save_image_as_png(loaded, td / "b.png")
+    assert (td / "b.png").read_bytes()[:8] == PNG
+    assert (loaded.file_format, loaded.filepath) == (fmt, path), "the user's image is left as it was"
+    loaded.pack()
+    _save_image_as_png(loaded, td / "c.png")
+    assert (td / "c.png").read_bytes()[:8] == PNG
+    (td / "bad.jpg").write_bytes(b"not an image")
+    try:
+        _place_texture(td / "bad.jpg", td / "bad.png", rename=False)
+        raise SystemExit("an unreadable texture must stop the pack")
+    except ValueError as e:
+        assert "can't read" in str(e) and "bad.jpg" in str(e), e
+print("PASS JPG, loaded and packed textures become PNG; unreadable ones say which file")
 print("ALL FIX BUTTON TESTS PASSED")

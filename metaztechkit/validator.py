@@ -684,14 +684,22 @@ def _job_texture_files(job_dir: Path, sku: str, mat_names: list[str]) -> dict[tu
 
 
 def _save_image_as_png(img: bpy.types.Image, dest: Path) -> None:
-    """Write a copy of the image as PNG without changing the user's image."""
-    tmp = img.copy()
+    """Write a copy of the image as PNG without changing the user's image.
+
+    Saves a copy of the image itself: Image.copy() of an image already read from disk has no pixels in
+    Blender 5.2 ("does not have any image data").
+    """
+    img.size[:]  # reads the file if it isn't yet
+    if not img.has_data:
+        where = bpy.path.abspath(img.filepath) if img.filepath else "inside the .blend"
+        raise ValueError(f"Blender can't read image '{img.name}' ({where}). The file is empty, damaged or not a "
+                         "real image. Export that map again, or delete the file.")
+    fmt = img.file_format
     try:
-        tmp.filepath_raw = str(dest)
-        tmp.file_format = "PNG"
-        tmp.save()
+        img.file_format = "PNG"
+        img.save(filepath=str(dest), save_copy=True)
     finally:
-        bpy.data.images.remove(tmp)
+        img.file_format = fmt
 
 
 def _place_texture(src: Path, dest: Path, rename: bool) -> None:
