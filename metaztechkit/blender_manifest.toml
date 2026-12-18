@@ -1,6 +1,6 @@
 schema_version = "1.0.1"
 id = "metaztechkit"
-version = "1.3.1"
+version = "1.3.2"
 name = "MetaZtech Kit"
 tagline = "MetaZtech alignment, QA, ZIP pack, Painter & Claude pie"
 maintainer = "MadSrei"
