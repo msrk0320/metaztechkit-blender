@@ -194,14 +194,15 @@ def _cms_glb(src: Path, dest: Path, max_px: int) -> None:
 
 
 def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> tuple[float, float]:
-    """Write <SKU>/<SKU>_HP.glb (4K textures at most) and _LP.glb (same mesh, 2K textures), like the CMS's own pair.
+    """Write <SKU>_HP.glb (4K textures at most) and _LP.glb (same mesh, 2K textures) in the job folder, like the
+    CMS's own pair. Not in <SKU>/, which must hold only the FBX and Textures/.
 
     AO is not in them, as in the CMS's GLBs: the exporter takes BaseColor alone from the AO Multiply node.
     Holds `lock` while swapping the files in, so the viewer never reads half a pair. Returns both sizes in MB.
     """
     deliv_dir = job_dir / sku
-    deliv_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=deliv_dir) as td:
+    job_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=job_dir) as td:
         hp, lp = Path(td) / f"{sku}_HP.glb", Path(td) / f"{sku}_LP.glb"
         with _textures_connected(objs, deliv_dir / "Textures", sku), _only_selected(objs):
             _export_glb(hp, export_image_format="AUTO")
@@ -210,7 +211,10 @@ def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> 
         sizes = tuple(p.stat().st_size / (1024 * 1024) for p in (hp, lp))
         with lock:
             for p in (hp, lp):
-                p.replace(deliv_dir / p.name)
+                p.replace(job_dir / p.name)
+                old = deliv_dir / p.name  # where 1.3.2 and older put them
+                if old.is_file():
+                    old.unlink()
     return sizes
 
 

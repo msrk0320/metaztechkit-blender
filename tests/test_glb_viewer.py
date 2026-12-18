@@ -68,7 +68,8 @@ assert not opened
 nodes = len(mat.node_tree.nodes)
 assert bpy.ops.mz.export_glb(preview=True) == {"FINISHED"}
 assert len(mat.node_tree.nodes) == nodes, "textures from the folder are only connected during the export"
-assert sorted(p.name for p in (job / SKU).iterdir()) == [f"{SKU}_HP.glb", f"{SKU}_LP.glb", "Textures"]
+assert sorted(p.name for p in (job / SKU).iterdir()) == ["Textures"], "the deliverable folder gets no GLBs"
+assert (job / f"{SKU}_HP.glb").is_file() and (job / f"{SKU}_LP.glb").is_file()
 assert opened == [f"http://127.0.0.1:{links.glb_viewer.port}/"]
 assert links.read_session(SKU)["viewer_port"] == links.glb_viewer.port
 
@@ -76,8 +77,8 @@ assert links.read_session(SKU)["viewer_port"] == links.glb_viewer.port
 bpy.ops.mz.load_textures_folder()
 assert mat.node_tree.nodes.get("MZ_AOMultiply")
 bpy.ops.mz.export_glb()
-hp, hp_sizes, _ = glb(job / SKU / f"{SKU}_HP.glb")
-lp, lp_sizes, lp_images = glb(job / SKU / f"{SKU}_LP.glb")
+hp, hp_sizes, _ = glb(job / f"{SKU}_HP.glb")
+lp, lp_sizes, lp_images = glb(job / f"{SKU}_LP.glb")
 m = hp["materials"][0]
 assert m["doubleSided"] and lp["materials"] == hp["materials"], "the CMS makes every material double-sided"
 assert "occlusionTexture" not in m and "baseColorFactor" not in m["pbrMetallicRoughness"], m
@@ -93,7 +94,7 @@ assert abs(img.pixels[0] - src.pixels[0]) < 0.003, "scaling down must not shift 
 url = opened[0]
 state = json.loads(get(url + "state?page=tab1"))  # the open page polls
 assert state["sku"] == SKU and set(state["files"]) == {"HP", "LP"}
-assert get(url + "HP.glb?1") == (job / SKU / f"{SKU}_HP.glb").read_bytes()
+assert get(url + "HP.glb?1") == (job / f"{SKU}_HP.glb").read_bytes()
 assert b"<!doctype html>" in get(url)[:20]
 for bad, host in (("../x", None), ("secret", None), ("state", "evil.example")):
     try:

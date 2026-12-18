@@ -393,8 +393,15 @@ class GlbViewer:
         return True
 
     def files(self) -> dict[str, Path]:
-        paths = {k: self.folder / f"{self.sku}_{k}.glb" for k in ("HP", "LP")}
-        return {k: p for k, p in paths.items() if p.is_file()}
+        """The job's GLBs: in the job folder, else in <SKU>/ where add-on 1.3.2 and older exported them."""
+        out = {}
+        for k in ("HP", "LP"):
+            for folder in (self.job, self.folder):
+                p = folder / f"{self.sku}_{k}.glb" if folder else None
+                if p and p.is_file():
+                    out[k] = p
+                    break
+        return out
 
     def info(self) -> dict:
         """What there is to compare: GLBs with their materials and textures, and the reference images."""
