@@ -487,20 +487,23 @@ class MZ_OT_load_textures_folder(_JobOp, bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _show_glbs(folder: Path, sku: str, reuse: bool) -> None:
-    """Open the viewer page. With reuse, an open page is left to reload itself."""
+def _show_glbs(folder: Path, sku: str) -> bool:
+    """Open the viewer page in the browser, at most once: an open page reloads itself.
+    Returns whether a browser tab was opened."""
     _note_blender(folder, sku)
     if not links.glb_viewer.files():
         raise RuntimeError(f"No {sku}_HP.glb yet. Use Export & Preview first")
-    if not (reuse and links.glb_viewer.page_open()):
-        webbrowser.open(f"http://127.0.0.1:{links.glb_viewer.port}/")
+    if not links.glb_viewer.should_open():
+        return False
+    webbrowser.open(f"http://127.0.0.1:{links.glb_viewer.port}/")
+    return True
 
 
 class MZ_OT_export_glb(_JobOp, bpy.types.Operator):
     bl_idname = "mz.export_glb"
     bl_label = "Export GLB (HP + LP)"
-    bl_description = ("Export the selected meshes, or the whole product, as <SKU>\\<SKU>_HP.glb (up to 4K textures) and "
-                      "<SKU>_LP.glb (2K textures)")
+    bl_description = ("Export the selected meshes, or the whole product, as <SKU>_HP.glb (up to 4K textures) and "
+                      "<SKU>_LP.glb (2K textures) in the job folder")
 
     preview: BoolProperty(name="Preview", default=False, options={"SKIP_SAVE"})
 
@@ -513,7 +516,7 @@ class MZ_OT_export_glb(_JobOp, bpy.types.Operator):
                 raise RuntimeError("No target meshes found")
             hp, lp = export_glbs(objs, folder, sku, links.glb_viewer.lock)
             if self.preview:
-                _show_glbs(folder, sku, reuse=True)
+                _show_glbs(folder, sku)
             big = hp > MAX_HP_GLB_MB or lp > MAX_LP_GLB_MB
             self.report({"WARNING" if big else "INFO"},
                         f"Exported {len(objs)} mesh(es): HP {hp:.1f} MB (max {MAX_HP_GLB_MB:.0f}), "
@@ -531,7 +534,10 @@ class MZ_OT_preview_glb(_JobOp, bpy.types.Operator):
     def execute(self, context):
         try:
             folder, sku, _ = _job(context)
-            _show_glbs(folder, sku, reuse=False)
+            if not _show_glbs(folder, sku):
+                self.report({"INFO"}, "The viewer is already open in your browser. If the browser was closed "
+                            "without closing the tab, try again in a minute" if links.glb_viewer.page_open()
+                            else "The viewer was opened a moment ago. Wait a few seconds")
         except Exception as e:  # noqa: BLE001
             return self.fail(e)
         return {"FINISHED"}

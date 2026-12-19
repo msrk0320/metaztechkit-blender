@@ -21,7 +21,13 @@ from .alignment import (
 from .captures import capture_bb_png, capture_df_png, capture_uv_png
 from .hygiene import clean_meshes, inspect_meshes
 from .spec_loader import apply_job_spec_to_scene, current_job, find_job_spec_for_context
-from .validator import export_fbx_and_pack_zip, run_validator_v2
+from .validator import (
+    delete_deliverable_extras,
+    deliverable_extras,
+    export_fbx_and_pack_zip,
+    move_deliverable_extras,
+    run_validator_v2,
+)
 
 
 class MZCheckItem(bpy.types.PropertyGroup):
@@ -218,6 +224,7 @@ class MZ_OT_capture_sheet(bpy.types.Operator):
         items=[("BB", "BB", ""), ("DF", "DF", ""), ("UV", "UV", ""), ("ALL", "ALL", "")],
         default="ALL",
     )
+    missing_only: BoolProperty(default=False, description="Only capture the ones the job folder does not have yet")
 
     def execute(self, context):
         objs = _targets(context)
@@ -226,14 +233,83 @@ class MZ_OT_capture_sheet(bpy.types.Operator):
             return {"CANCELLED"}
         use_inches(context.scene)
         jdir, sku = current_job(context)
+
+        def wanted(kind: str) -> bool:
+            if self.kind not in (kind, "ALL"):
+                return False
+            return not (self.missing_only and (jdir / f"{sku}_{kind}.png").exists())
+
         written = []
-        if self.kind in ("BB", "ALL"):
+        if wanted("BB"):
             written.append(capture_bb_png(context, objs, jdir / f"{sku}_BB.png").name)
-        if self.kind in ("DF", "ALL"):
+        if wanted("DF"):
             written.append(capture_df_png(context, objs, jdir / f"{sku}_DF.png").name)
-        if self.kind in ("UV", "ALL"):
+        if wanted("UV"):
             written.append(capture_uv_png(objs, jdir / f"{sku}_UV.png").name)
-        self.report({"INFO"}, f"Captured: {', '.join(written)} -> {jdir}")
+        if self.missing_only:
+            _set_check(context.scene.mz_kit, "required_shots", "PASS", "All 3 present (_BB.png, _DF.png, _UV.png)")
+        self.report({"INFO"}, f"Captured: {', '.join(written) or 'nothing missing'} -> {jdir}")
+        return {"FINISHED"}
+
+
+def _set_check(p, check_id: str, status: str, detail: str) -> None:
+    """Update one check of the last validator run in the panel and its summary line, without running it all again."""
+    item = next((c for c in p.checks if c.check_id == check_id), None)
+    if item is None:
+        return
+    item.status, item.detail = status, detail
+    counts = {k: sum(1 for c in p.checks if c.status == k) for k in ("PASS", "WARN", "FAIL")}
+    p.last_overall = "FAIL" if counts["FAIL"] else "WARN" if counts["WARN"] else "PASS"
+    p.last_summary = f"{p.last_overall} — {counts['PASS']} PASS, {counts['WARN']} WARN, {counts['FAIL']} FAIL"
+
+
+class MZ_OT_fix_deliverable(bpy.types.Operator):
+    bl_idname = "mz.fix_deliverable"
+    bl_label = "Clean Deliverable Folder"
+    bl_description = "Move or delete everything in <SKU>\\ except <SKU>.fbx and Textures\\"
+    bl_options = {"INTERNAL"}
+
+    action: EnumProperty(
+        items=[
+            ("MOVE", "Move to job folder", "Move the extra items up into the job folder, next to the .blend"),
+            ("DELETE", "Delete", "Send the extra items to the Recycle Bin"),
+        ],
+        default="MOVE",
+    )
+
+    @classmethod
+    def description(cls, context, props):
+        return dict(MOVE="Move the extra items out of the deliverable folder into the job folder (nothing is lost)",
+                    DELETE="Send the extra items in the deliverable folder to the Recycle Bin").get(props.action, "")
+
+    def invoke(self, context, event):
+        jdir, sku = current_job(context)
+        if self.action == "DELETE" and deliverable_extras(jdir, sku):
+            return context.window_manager.invoke_confirm(
+                self, event, title="Delete extra items?",
+                message=", ".join(x.name for x in deliverable_extras(jdir, sku)), confirm_text="Delete", icon="WARNING")
+        return self.execute(context)
+
+    def execute(self, context):
+        jdir, sku = current_job(context)
+        if not deliverable_extras(jdir, sku):
+            self.report({"INFO"}, f"Nothing extra in {sku}\\")
+        else:
+            try:
+                if self.action == "MOVE":
+                    done = [x.name for x in move_deliverable_extras(jdir, sku)]
+                    self.report({"INFO"}, f"Moved to {jdir}: {', '.join(done)}")
+                else:
+                    done = delete_deliverable_extras(jdir, sku)
+                    self.report({"INFO"}, f"Sent to the Recycle Bin: {', '.join(done)}")
+            except OSError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+        left = [x.name for x in deliverable_extras(jdir, sku)]
+        if left:
+            _set_check(context.scene.mz_kit, "deliv_clean", "FAIL", f"Unexpected items in {sku}/: {', '.join(left)}")
+        elif (jdir / sku).is_dir():
+            _set_check(context.scene.mz_kit, "deliv_clean", "PASS", f"Only '{sku}.fbx' and 'Textures/' present")
         return {"FINISHED"}
 
 
@@ -401,6 +477,19 @@ class MZ_PT_captures(bpy.types.Panel):
         op_uv.kind = "UV"
 
 
+def _draw_fix(box, ch) -> None:
+    """Buttons under a failed or warned check that fix it from here."""
+    if ch.check_id == "deliv_clean" and ch.status == "FAIL":
+        row = box.row(align=True)
+        row.operator("mz.fix_deliverable", text="Move out", icon="FORWARD").action = "MOVE"
+        row.operator("mz.fix_deliverable", text="Delete", icon="TRASH").action = "DELETE"
+    elif ch.check_id == "required_shots":
+        op = box.operator("mz.capture_sheet", text="Capture missing", icon="RESTRICT_RENDER_OFF")
+        op.kind, op.missing_only = "ALL", True
+    elif ch.check_id == "zip_verify" or (ch.check_id == "fbx_size" and ch.status == "WARN"):
+        box.operator("mz.export_and_pack", text="Export FBX & Pack ZIP again", icon="PACKAGE")
+
+
 class MZ_PT_validator(bpy.types.Panel):
     bl_label = "5. Validator v2 & Pack ZIP"
     bl_idname = "MZ_PT_validator"
@@ -423,6 +512,7 @@ class MZ_PT_validator(bpy.types.Panel):
                 if ch.status in ("FAIL", "WARN"):
                     row = box.row()
                     row.label(text=f"[{ch.status}] {ch.label}: {ch.detail[:52]}")
+                    _draw_fix(box, ch)
 
 
 CLASSES = (
@@ -436,6 +526,7 @@ CLASSES = (
     MZ_OT_toggle_guides,
     MZ_OT_clean_mesh,
     MZ_OT_capture_sheet,
+    MZ_OT_fix_deliverable,
     MZ_OT_validate_v2,
     MZ_OT_export_and_pack,
     MZ_PT_main,

@@ -39,8 +39,8 @@ def glb(path):
     return doc, [struct.unpack(">II", i[16:24]) for i in images], images
 
 
-def get(url, host=None):
-    req = urllib.request.Request(url, headers={"Host": host} if host else {})
+def get(url, host=None, data=None):
+    req = urllib.request.Request(url, data=data, headers={"Host": host} if host else {})
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.read()
 
@@ -68,7 +68,8 @@ assert not opened
 nodes = len(mat.node_tree.nodes)
 assert bpy.ops.mz.export_glb(preview=True) == {"FINISHED"}
 assert len(mat.node_tree.nodes) == nodes, "textures from the folder are only connected during the export"
-assert sorted(p.name for p in (job / SKU).iterdir()) == [f"{SKU}_HP.glb", f"{SKU}_LP.glb", "Textures"]
+assert sorted(p.name for p in (job / SKU).iterdir()) == ["Textures"], "the deliverable folder gets no GLBs"
+assert (job / f"{SKU}_HP.glb").is_file() and (job / f"{SKU}_LP.glb").is_file()
 assert opened == [f"http://127.0.0.1:{links.glb_viewer.port}/"]
 assert links.read_session(SKU)["viewer_port"] == links.glb_viewer.port
 
@@ -76,8 +77,8 @@ assert links.read_session(SKU)["viewer_port"] == links.glb_viewer.port
 bpy.ops.mz.load_textures_folder()
 assert mat.node_tree.nodes.get("MZ_AOMultiply")
 bpy.ops.mz.export_glb()
-hp, hp_sizes, _ = glb(job / SKU / f"{SKU}_HP.glb")
-lp, lp_sizes, lp_images = glb(job / SKU / f"{SKU}_LP.glb")
+hp, hp_sizes, _ = glb(job / f"{SKU}_HP.glb")
+lp, lp_sizes, lp_images = glb(job / f"{SKU}_LP.glb")
 m = hp["materials"][0]
 assert m["doubleSided"] and lp["materials"] == hp["materials"], "the CMS makes every material double-sided"
 assert "occlusionTexture" not in m and "baseColorFactor" not in m["pbrMetallicRoughness"], m
@@ -91,9 +92,9 @@ src = bpy.data.images.load(str(textures / f"{SKU}_Wood_BaseColor.png"))
 assert abs(img.pixels[0] - src.pixels[0]) < 0.003, "scaling down must not shift the colours"
 
 url = opened[0]
-state = json.loads(get(url + "state"))
+state = json.loads(get(url + "state?page=tab1"))  # the open page polls
 assert state["sku"] == SKU and set(state["files"]) == {"HP", "LP"}
-assert get(url + "HP.glb?1") == (job / SKU / f"{SKU}_HP.glb").read_bytes()
+assert get(url + "HP.glb?1") == (job / f"{SKU}_HP.glb").read_bytes()
 assert b"<!doctype html>" in get(url)[:20]
 for bad, host in (("../x", None), ("secret", None), ("state", "evil.example")):
     try:
@@ -103,9 +104,16 @@ for bad, host in (("../x", None), ("secret", None), ("state", "evil.example")):
         assert e.code == 404
 bpy.ops.mz.export_glb(preview=True)
 assert len(opened) == 1, "an open page reloads itself, no second tab"
-assert json.loads(get(url + "state")) != state, "the page sees the new export"
+assert json.loads(get(url + "state?page=tab1")) != state, "the page sees the new export"
 bpy.ops.mz.preview_glb()
-assert len(opened) == 2
+assert len(opened) == 1, "no second tab within OPEN_GAP"
+links.glb_viewer.opened -= links.OPEN_GAP + 1
+links.glb_viewer.pages["tab1"] -= 60  # a tab in the background may ask only once a minute
+bpy.ops.mz.preview_glb()
+assert len(opened) == 1, "no second tab while the first is open in the background"
+assert get(url + "bye?page=tab1", data=b"") == b"ok"  # the tab was closed
+bpy.ops.mz.preview_glb()
+assert len(opened) == 2, "Preview opens the page again once the tab was closed"
 
 def fails(address, code, text=b""):
     try:
@@ -164,9 +172,9 @@ def fake_link(_port, path, data, timeout):
 before = {p: p.read_bytes() for p in (job / SKU).rglob("*") if p.is_file()}
 links.link_call, links.painter_running = fake_link, lambda _sku: True
 links.write_session(SKU, painter_link_port=1)
-links.glb_viewer.seen = -1e9
+links.glb_viewer.pages.clear()
 assert "skipped" in json.loads(get(url + f"refresh?sku={SKU}&saved=1")) and not asked, "no page open: no work on save"
-get(url + "state")
+get(url + "state?page=tab1")
 fails("refresh?sku=OTHER", 400, b"not OTHER")
 assert json.loads(get(url + f"refresh?sku={SKU}&saved=1"))["materials_without_textures"] == []
 assert asked == [("/export", str(links.sessions_dir().parent / "live" / SKU / "Textures"), "MetaExp 4 5 19")], asked
