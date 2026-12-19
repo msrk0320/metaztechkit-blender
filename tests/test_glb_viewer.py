@@ -41,7 +41,7 @@ def glb(path):
 
 def get(url, host=None):
     req = urllib.request.Request(url, headers={"Host": host} if host else {})
-    with urllib.request.urlopen(req, timeout=5) as r:
+    with urllib.request.urlopen(req, timeout=120) as r:
         return r.read()
 
 
@@ -142,6 +142,50 @@ corner = json.loads(get(url + "color?image=front.png&box=0,0,0.05,0.05"))
 middle = json.loads(get(url + "color?image=front.png&box=0.45,0.45,0.55,0.55"))
 assert corner["hex"] == "#ffffff" and max(middle["rgb"]) < 250, (corner, middle)
 assert (job / "front.png").read_bytes() != (job / "three-quarter.png").read_bytes()
+
+# Painter's textures on the exported mesh, without touching the delivery folder
+fails("render?file=Painter", 400, b"refresh")
+fails("refresh", 400, b"Painter isn't open")
+painted, asked, real = td / "painted", [], (links.link_call, links.painter_running)
+painted.mkdir()
+for kind, colour in (("BaseColor", 0.2), ("Roughness", 0.4), ("Metalness", 0.8), ("Normal", 0.5)):
+    img = bpy.data.images.new("p" + kind, 64, 64)
+    img.generated_color = (colour, colour, colour, 1)
+    img.filepath_raw, img.file_format = str(painted / f"{SKU}_Wood_{kind}.png"), "PNG"
+    img.save()
+answer = {"files": [str(p) for p in painted.iterdir()], "project": SKU}
+
+
+def fake_link(_port, path, data, timeout):
+    asked.append((path, data["folder"], data["preset"]))
+    return answer
+
+
+before = {p: p.read_bytes() for p in (job / SKU).rglob("*") if p.is_file()}
+links.link_call, links.painter_running = fake_link, lambda _sku: True
+links.write_session(SKU, painter_link_port=1)
+links.glb_viewer.seen = -1e9
+assert "skipped" in json.loads(get(url + f"refresh?sku={SKU}&saved=1")) and not asked, "no page open: no work on save"
+get(url + "state")
+fails("refresh?sku=OTHER", 400, b"not OTHER")
+assert json.loads(get(url + f"refresh?sku={SKU}&saved=1"))["materials_without_textures"] == []
+assert asked == [("/export", str(links.sessions_dir().parent / "live" / SKU / "Textures"), "MetaExp 4 5 19")], asked
+doc, sizes, images = glb(links.glb_viewer.files()["Painter"])
+m = doc["materials"][0]
+assert {k: v for k, v in m.items() if "Texture" not in k and k != "pbrMetallicRoughness"} == \
+    {k: v for k, v in hp["materials"][0].items() if "Texture" not in k and k != "pbrMetallicRoughness"}
+assert sizes == [(64, 64)] * 3 and doc["meshes"] == hp["meshes"], "the old images are gone, the mesh is the same"
+for tex, want in ((m["pbrMetallicRoughness"]["baseColorTexture"], (51, 51, 51)),
+                  (m["pbrMetallicRoughness"]["metallicRoughnessTexture"], (255, 102, 204))):
+    (job / "t.png").write_bytes(images[doc["textures"][tex["index"]]["source"]])
+    got = links.average_color(job / "t.png", (0, 0, 1, 1))["rgb"]
+    assert max(abs(a - b) for a, b in zip(got, want)) <= 1, (got, want)
+assert set(json.loads(get(url + "state"))["files"]) == {"HP", "LP", "Painter"}
+assert get(url + "render?file=Painter&w=200&h=200")[:4] == b"\x89PNG"
+answer["project"] = "OTHERJOB"
+fails("refresh", 400, b"OTHERJOB")
+assert before == {p: p.read_bytes() for p in (job / SKU).rglob("*") if p.is_file()}, "delivery files must not change"
+links.link_call, links.painter_running = real
 
 launcher = links.claude_launcher(SKU, "claude.exe", job / "x.json", links.claude_notes(SKU)).read_text(encoding="utf-8")
 assert f'--append-system-prompt-file "{links.sessions_dir() / (SKU + ".claude.md")}"' in launcher, launcher

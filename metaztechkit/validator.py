@@ -16,6 +16,7 @@ import bpy
 
 from .alignment import not_delivered, to_object_mode
 from .hygiene import inspect_meshes, model_checksum
+from .links import glb_bytes, read_glb
 
 CORE_MAPS = ["BaseColor", "Metalness", "Normal", "Occlusion", "Roughness"]
 OPTIONAL_MAPS = ["Opacity", "Emissive", "Height"]
@@ -171,26 +172,12 @@ def _shrink_image(data: bytes, max_px: int) -> bytes:
 
 def _cms_glb(src: Path, dest: Path, max_px: int) -> None:
     """Copy a GLB the way the CMS makes it: every material double-sided, textures at most max_px."""
-    data = src.read_bytes()
-    n = struct.unpack_from("<I", data, 12)[0]
-    doc, blob = json.loads(data[20:20 + n]), data[28 + n:]
+    doc, parts = read_glb(src)
     for m in doc.get("materials", []):
         m["doubleSided"] = True
-    images = {i["bufferView"] for i in doc.get("images", [])}
-    out = bytearray()
-    for i, view in enumerate(doc["bufferViews"]):
-        at = view.get("byteOffset", 0)
-        part = blob[at:at + view["byteLength"]]
-        if i in images:
-            part = _shrink_image(part, max_px)
-        view["byteOffset"], view["byteLength"] = len(out), len(part)
-        out += part + b"\0" * (-len(part) % 4)
-    doc["buffers"][0]["byteLength"] = len(out)
-    head = json.dumps(doc, separators=(",", ":")).encode()
-    head += b" " * (-len(head) % 4)
-    dest.write_bytes(struct.pack("<4sII", b"glTF", 2, 28 + len(head) + len(out))
-                     + struct.pack("<I4s", len(head), b"JSON") + head
-                     + struct.pack("<I4s", len(out), b"BIN\0") + out)
+    for i in {i["bufferView"] for i in doc.get("images", [])}:
+        parts[i] = _shrink_image(parts[i], max_px)
+    dest.write_bytes(glb_bytes(doc, parts))
 
 
 def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> tuple[float, float]:

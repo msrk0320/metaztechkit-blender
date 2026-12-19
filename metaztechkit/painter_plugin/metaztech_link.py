@@ -13,16 +13,26 @@ POST routes (JSON in, {"ok": bool, "error": text, ...} out):
 - /export       {"folder", "preset"}: export every texture set with that export preset into folder.
 - /status       {}: {"open", "file", "dirty"}
 - /save         {}: save the open project.
+Also docks the "Client viewer" panel: the page the job's Blender serves (its GLB viewer, lit like the CMS's 3JS tab).
+Saving the project, or the panel's Refresh, asks that Blender to put the textures on the job's mesh again; Blender
+fetches them through /export into a cache folder, so the job's own Textures folder is not touched.
 Project calls must run on Painter's main thread, so the HTTP thread hands each job to a Qt timer.
 """
+import ctypes
 import importlib
 import json
 import os
 import queue
+import subprocess
+import tempfile
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 import substance_painter.baking as sp_baking
 import substance_painter.event as sp_event
 import substance_painter.export as sp_export
@@ -32,7 +42,7 @@ import substance_painter.textureset as sp_textureset
 import substance_painter.ui as ui
 import substance_painter_plugins
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 JOB_TIMEOUT_S = 600     # a 4K export of many texture sets takes a while
 MAX_BODY = 1 << 20
 POLL_MS = 250
@@ -43,6 +53,7 @@ _jobs = queue.Queue()
 _server = None
 _timer = None
 _busy = False
+_viewer = None
 
 
 def _port():
@@ -123,6 +134,230 @@ def _add_channels():
     if failed:
         sp_log.warning("MetaZtech Link: could not add channels: %s" % "; ".join(failed))
     return added
+
+
+# ---------- client viewer ----------
+
+BROWSERS = tuple(os.path.join(os.environ.get(d, ""), exe)
+                 for exe in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe")
+                 for d in ("ProgramFiles(x86)", "ProgramFiles"))
+GWL_STYLE, WS_POPUP, WS_CHILD = -16, 0x80000000, 0x40000000
+SWP_FLAGS = 0x0004 | 0x0010 | 0x0020 | 0x0040  # no z-order, no activate, frame changed, show
+_user32 = ctypes.WinDLL("user32")  # an own copy: argtypes set on ctypes.windll are shared with every other plugin
+_WndProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_user32.EnumWindows.argtypes = [_WndProc, wintypes.LPARAM]
+_user32.EnumChildWindows.argtypes = [wintypes.HWND, _WndProc, wintypes.LPARAM]
+_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.IsWindow.argtypes = _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+_user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+_user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+_user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+
+
+def _windows(class_name, pid=None, parent=None):
+    """Visible windows of that class: the top-level ones of pid, or those inside parent."""
+    found = []
+
+    def visit(hwnd, _):
+        name, owner = ctypes.create_unicode_buffer(64), wintypes.DWORD()
+        _user32.GetClassNameW(hwnd, name, 64)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if name.value == class_name and (parent or owner.value == pid) and _user32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    if parent:
+        _user32.EnumChildWindows(parent, _WndProc(visit), 0)
+    else:
+        _user32.EnumWindows(_WndProc(visit), 0)
+    return found
+
+
+def _viewer_port():
+    """Where this job's Blender serves its viewer now; a restarted Blender gets another port."""
+    path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "MetaZtech", "sessions", os.environ.get("MZ_SKU", "") + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(json.load(f).get("viewer_port") or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+class _Holder(QtWidgets.QWidget):
+    """Shows a browser window as its child. Painter's own web engine runs without the GPU, so it can't draw WebGL."""
+
+    def __init__(self):
+        super().__init__()
+        self.hwnd = None
+        self.setAttribute(QtCore.Qt.WA_NativeWindow, True)
+        self.setMinimumSize(240, 200)
+
+    def embed(self, hwnd):
+        self.hwnd = hwnd
+        style = _user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
+        _user32.SetWindowLongPtrW(hwnd, GWL_STYLE, (style & ~WS_POPUP) | WS_CHILD)
+        _user32.SetParent(hwnd, int(self.winId()))
+        self.place()
+
+    def place(self):
+        """Fill this widget with the page; the browser's title bar and borders fall outside and are cut off."""
+        if not (self.hwnd and _user32.IsWindow(self.hwnd)):
+            return
+        outer, page = wintypes.RECT(), wintypes.RECT()
+        _user32.GetWindowRect(self.hwnd, ctypes.byref(outer))
+        inside = _windows("Chrome_RenderWidgetHostHWND", parent=self.hwnd)
+        if inside:
+            _user32.GetWindowRect(inside[0], ctypes.byref(page))
+        else:
+            page = outer
+        left, top = page.left - outer.left, page.top - outer.top
+        dpr = self.devicePixelRatioF()
+        want = (-left, -top, round(self.width() * dpr) + left + outer.right - page.right,
+                round(self.height() * dpr) + top + outer.bottom - page.bottom)
+        origin = wintypes.RECT()
+        _user32.GetWindowRect(int(self.winId()), ctypes.byref(origin))
+        now = (outer.left - origin.left, outer.top - origin.top, outer.right - outer.left, outer.bottom - outer.top)
+        if want != now:
+            _user32.SetWindowPos(self.hwnd, None, *want, SWP_FLAGS)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.place()
+
+    def event(self, event):
+        if event.type() == QtCore.QEvent.WinIdChange and getattr(self, "hwnd", None):
+            QtCore.QTimer.singleShot(0, lambda: self.embed(self.hwnd))  # docking made a new native window
+        return super().event(event)
+
+
+class _ClientViewer(QtWidgets.QWidget):
+    answered = QtCore.Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Client viewer")
+        self.setObjectName("MetaZtechClientViewer")
+        self.browser, self.port, self.asking = None, 0, False
+        self.holder, self.status = _Holder(), QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+        refresh = QtWidgets.QPushButton("Refresh")
+        refresh.setToolTip("Show the textures as they are now, saved or not. Saving the project does this too.")
+        refresh.clicked.connect(lambda: self.refresh())
+        window = QtWidgets.QPushButton("Open in browser")
+        window.clicked.connect(self.open_in_browser)
+        bar = QtWidgets.QHBoxLayout()
+        for w in (refresh, window):
+            bar.addWidget(w)
+        bar.addWidget(self.status, 1)
+        box = QtWidgets.QVBoxLayout(self)
+        box.setContentsMargins(4, 4, 4, 4)
+        box.addLayout(bar)
+        box.addWidget(self.holder, 1)
+        self.answered.connect(self._answered)
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(500)
+
+    def _tick(self):
+        """Keep the page in the panel: start it when the panel is shown, again when it or its Blender went away."""
+        if not self.isVisible():
+            return
+        if self.holder.hwnd and _user32.IsWindow(self.holder.hwnd):
+            self.holder.place()
+            if _viewer_port() in (0, self.port):
+                return
+        if self.browser and self.browser.poll() is None and not self.holder.hwnd:
+            found = _windows("Chrome_WidgetWin_1", pid=self.browser.pid)
+            if found:
+                self.holder.embed(found[0])
+            return
+        self.close_browser()
+        port, exe = _viewer_port(), next((b for b in BROWSERS if os.path.isfile(b)), None)
+        if not port or not exe:
+            self.status.setText("Open this job's .blend in Blender to see it here" if exe else
+                                "Microsoft Edge or Google Chrome is needed")
+            return
+        self.port = port
+        self.profile = tempfile.TemporaryDirectory(prefix="mz_viewer_", ignore_cleanup_errors=True)
+        self.browser = subprocess.Popen([
+            exe, "--app=http://127.0.0.1:%d/" % port, "--user-data-dir=" + self.profile.name, "--no-first-run",
+            "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-networking",
+            "--disable-features=CalculateNativeWinOcclusion,Translate", "--disable-background-timer-throttling",
+            "--window-position=-32000,-32000", "--window-size=800,600"])
+
+    def close_browser(self):
+        self.holder.hwnd = None
+        if self.browser:
+            self.browser.kill()
+            self.browser.wait()
+            self.browser = None
+            self.profile.cleanup()
+
+    def open_in_browser(self):
+        port = _viewer_port()
+        if port:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl("http://127.0.0.1:%d/" % port))
+        else:
+            self.status.setText("Open this job's .blend in Blender first")
+
+    def refresh(self, saved=False):
+        """Blender does the work and asks this Painter for the textures, so wait for it off the main thread."""
+        port = _viewer_port()
+        if self.asking or not port:
+            if not port and not saved:
+                self.status.setText("Open this job's .blend in Blender first")
+            return
+        self.asking = True
+        self.status.setText("Refreshing…")
+        query = {"sku": os.environ.get("MZ_SKU", "")}
+        if saved:
+            query["saved"] = "1"
+
+        def ask():
+            try:
+                url = "http://127.0.0.1:%d/refresh?%s" % (port, urllib.parse.urlencode(query))
+                with urllib.request.urlopen(url, timeout=JOB_TIMEOUT_S + 60) as r:
+                    answer = json.loads(r.read())
+                bare = answer.get("materials_without_textures")
+                text = ("" if "skipped" in answer else "No complete texture set for: %s" % ", ".join(bare) if bare else
+                        "Updated " + QtCore.QTime.currentTime().toString("HH:mm:ss"))
+            except urllib.error.HTTPError as e:
+                text = e.read().decode("utf-8", "replace")
+            except (OSError, ValueError):
+                text = "Blender is not answering. Is this job's .blend open?"
+            self.answered.emit(text)
+
+        threading.Thread(target=ask, daemon=True).start()
+
+    def _answered(self, text):
+        self.asking = False
+        self.status.setText(text)
+
+
+def _project_saved(_event):
+    _when_ready(lambda: _viewer and _viewer.refresh(saved=True), "the client viewer's refresh")
+
+
+def _start_viewer():
+    global _viewer
+    _viewer = _ClientViewer()
+    ui.add_dock_widget(_viewer)
+    sp_event.DISPATCHER.connect_strong(sp_event.ProjectSaved, _project_saved)
+    QtWidgets.QApplication.instance().aboutToQuit.connect(_viewer.close_browser)
+
+
+def _stop_viewer():
+    global _viewer
+    if _viewer:
+        sp_event.DISPATCHER.disconnect(sp_event.ProjectSaved, _project_saved)
+        _viewer.timer.stop()
+        _viewer.close_browser()
+        ui.delete_ui_element(_viewer)
+        _viewer = None
 
 
 # ---------- routes ----------
@@ -400,6 +635,11 @@ def start_plugin():
         sp_log.warning("MetaZtech Link not started; port %d is taken: %s" % (port, e))
         return
     threading.Thread(target=_server.serve_forever, daemon=True).start()
+    if os.environ.get("MZ_SKU"):  # an older MetaZtech Kit doesn't set it
+        try:
+            _start_viewer()
+        except Exception as e:  # the link must work without the panel
+            sp_log.warning("MetaZtech Link: no client viewer panel: %s" % e)
     if os.environ.get("SP_BRIDGE_PORT"):
         QtCore.QTimer.singleShot(2000, _start_sp_bridge)  # after Painter has loaded its own plugins
     sp_log.info("MetaZtech Link %s listening on 127.0.0.1:%d" % (VERSION, port))
@@ -407,6 +647,7 @@ def start_plugin():
 
 def close_plugin():
     global _server, _timer
+    _stop_viewer()
     if _server:
         while not _jobs.empty():
             _jobs.get()[2].put("MetaZtech Link was stopped.")

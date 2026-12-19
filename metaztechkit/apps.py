@@ -115,6 +115,8 @@ def _job(context):
 
 
 def _note_blender(folder: Path, sku: str) -> None:
+    if __package__ in bpy.context.preferences.addons:  # not when only imported, as in the tests
+        links.glb_viewer.preset = _prefs().export_preset
     links.glb_viewer.show(folder, sku)
     links.write_session(sku, blender_pid=os.getpid(), blender_port=_state["blender_port"],
                         blend=bpy.data.filepath, viewer_port=links.glb_viewer.port)

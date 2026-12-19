@@ -207,7 +207,7 @@ def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
         write_session(sku, painter_link_port=None, painter_bridge_port=None)
         s = painter_ports(sku)
     # substance-painter-mcp uses 60043 in every Painter unless told otherwise, so a second Painter can't start it
-    env = dict(os.environ, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]),
+    env = dict(os.environ, MZ_SKU=sku, MZ_LINK_PORT=str(s["painter_link_port"]), SP_BRIDGE_PORT=str(s["painter_bridge_port"]),
                SP_MCP_BRIDGE_PORT=str(pick_port(MCP_PORTS)))
     # Blender sets OCIO to its own colour config; Painter would use it for new projects instead of its default
     env.pop("OCIO", None)
@@ -248,6 +248,112 @@ def average_color(path: Path, box: tuple[float, ...]) -> dict:
     return {"rgb": rgb, "hex": "#%02x%02x%02x" % tuple(rgb), "image_size": [w, h]}
 
 
+def read_glb(path: Path) -> tuple[dict, list[bytes]]:
+    """A GLB's JSON and the bytes of each of its bufferViews."""
+    data = path.read_bytes()
+    n = struct.unpack_from("<I", data, 12)[0]
+    doc, blob = json.loads(data[20:20 + n]), data[28 + n:]
+    return doc, [blob[v.get("byteOffset", 0):v.get("byteOffset", 0) + v["byteLength"]] for v in doc["bufferViews"]]
+
+
+def glb_bytes(doc: dict, parts: list[bytes]) -> bytes:
+    """The GLB of a JSON and its bufferViews' bytes; sets their offsets and sizes."""
+    out = bytearray()
+    for view, part in zip(doc["bufferViews"], parts, strict=True):
+        view["byteOffset"], view["byteLength"] = len(out), len(part)
+        out += part + b"\0" * (-len(part) % 4)
+    doc["buffers"] = [{"byteLength": len(out)}]
+    head = json.dumps(doc, separators=(",", ":")).encode()
+    head += b" " * (-len(head) % 4)
+    return (struct.pack("<4sII", b"glTF", 2, 28 + len(head) + len(out)) + struct.pack("<I4s", len(head), b"JSON")
+            + head + struct.pack("<I4s", len(out), b"BIN\0") + out)
+
+
+def _metal_rough_png(rough: Path, metal: Path, dest: Path) -> bytes:
+    """Roughness and metalness in one image, packed as Blender's glTF exporter does: red 1, green rough, blue metal."""
+    import numpy as np
+    import OpenImageIO as oiio
+    grey = []
+    for p in (rough, metal):
+        src = oiio.ImageInput.open(str(p))
+        if not src:
+            raise ValueError(f"Can't read {p.name}")
+        grey.append(src.read_image("uint8")[:, :, 0])
+        src.close()
+    if grey[0].shape != grey[1].shape:
+        raise ValueError(f"{rough.name} and {metal.name} have different sizes")
+    h, w = grey[0].shape
+    spec = oiio.ImageSpec(w, h, 3, "uint8")
+    spec.attribute("png:compressionLevel", 1)
+    out = oiio.ImageOutput.create(str(dest))
+    if not (out and out.open(str(dest), spec)
+            and out.write_image(np.dstack([np.full_like(grey[0], 255), *grey])) and out.close()):
+        raise RuntimeError(f"Could not write {dest.name}")
+    return dest.read_bytes()
+
+
+def painter_glb(base: Path, files: list[str], project: str, dest: Path) -> list[str]:
+    """Write dest: the mesh and materials of the exported GLB `base` with the textures Painter just exported, set up as
+    Blender's export would. Returns the materials that got no textures."""
+    doc, parts = read_glb(base)
+    maps: dict[tuple[str, str], Path] = {}
+    for f in map(Path, files):
+        stem = f.stem[len(project) + 1:] if f.stem.lower().startswith(project.lower() + "_") else f.stem
+        mat, _, kind = stem.rpartition("_")
+        maps[mat.lower(), kind] = f
+
+    def texture(name: str, png: bytes) -> dict:
+        parts.append(png)
+        doc["bufferViews"].append({"buffer": 0})
+        images, textures = doc.setdefault("images", []), doc.setdefault("textures", [])
+        images.append({"bufferView": len(parts) - 1, "mimeType": "image/png", "name": name})
+        if not doc.get("samplers"):
+            doc["samplers"] = [{"magFilter": 9729, "minFilter": 9987}]
+        textures.append({"sampler": 0, "source": len(images) - 1})
+        return {"index": len(textures) - 1}
+
+    bare = []
+    for m in doc.get("materials", []):
+        base_color, rough, metal, normal = (maps.get((m.get("name", "").lower(), k))
+                                            for k in ("BaseColor", "Roughness", "Metalness", "Normal"))
+        if not (base_color and rough and metal and normal):
+            bare.append(m.get("name", "?"))
+            continue
+        pbr = m.setdefault("pbrMetallicRoughness", {})
+        for factor in ("baseColorFactor", "metallicFactor", "roughnessFactor"):
+            pbr.pop(factor, None)
+        pbr["baseColorTexture"] = texture(base_color.stem, base_color.read_bytes())
+        pbr["metallicRoughnessTexture"] = texture(
+            f"{rough.stem}-{metal.stem}", _metal_rough_png(rough, metal, rough.with_name("packed.png")))
+        m["normalTexture"] = texture(normal.stem, normal.read_bytes())
+    if len(bare) == len(doc.get("materials", [])):
+        raise ValueError("No texture set in Painter has the name of a material in the GLB")
+    # Images that only the old textures used would double the file
+    refs = [r for m in doc["materials"] for r in _texture_refs(m)]
+    textures = sorted({r["index"] for r in refs})
+    images = sorted({doc["textures"][i]["source"] for i in textures})
+    for r in refs:
+        r["index"] = textures.index(r["index"])
+    for i, img in enumerate(doc["images"]):
+        if i not in images:
+            parts[img["bufferView"]] = b"\0\0\0\0"
+    doc["textures"] = [dict(t, source=images.index(t["source"])) for t in (doc["textures"][i] for i in textures)]
+    doc["images"] = [doc["images"][i] for i in images]
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_bytes(glb_bytes(doc, parts))
+    os.replace(tmp, dest)
+    return bare
+
+
+def _texture_refs(node) -> list[dict]:
+    """Every {"index": n} texture reference in a glTF material, extensions included."""
+    if isinstance(node, list):
+        return [r for v in node for r in _texture_refs(v)]
+    if not isinstance(node, dict):
+        return []
+    return [r for k, v in node.items() for r in ([v] if k.endswith("Texture") else _texture_refs(v))]
+
+
 class GlbViewer:
     """Serves viewer.html and one job's GLBs to this PC only. The page asks /state for changes and reloads itself.
 
@@ -259,7 +365,9 @@ class GlbViewer:
         self.job, self.folder, self.sku = None, None, ""
         self.render_lock = threading.Lock()  # one headless browser at a time
         self.shot = None  # the render being waited for: its secret id, then its PNG
-        self.seen = 0.0  # when a page last asked for /state
+        self.seen = -1e9  # when a page last asked for /state
+        self.preset = "MetaExp 4 5 19"  # Painter's export preset; the add-on sets its preference here
+        self.refresh_lock = threading.Lock()
         self.server = None
 
     @property
@@ -294,7 +402,36 @@ class GlbViewer:
 
     def files(self) -> dict[str, Path]:
         paths = {k: self.folder / f"{self.sku}_{k}.glb" for k in ("HP", "LP")}
+        paths["Painter"] = self.live_dir() / f"{self.sku}_Painter.glb"
         return {k: p for k, p in paths.items() if p.is_file()}
+
+    def live_dir(self) -> Path:
+        """Where refresh() works: a cache outside the job folder, so the delivery files never change."""
+        return sessions_dir().parent / "live" / self.sku
+
+    def refresh(self, sku: str = "", saved: str = "") -> dict:
+        """Put the textures of the job's open Painter project, saved or not, on the exported HP mesh: the Painter GLB.
+
+        saved: Painter asks because its project was saved; then this is only done while a viewer page is open."""
+        if sku and sku != self.sku:
+            raise ValueError(f"This Blender now has {self.sku} open, not {sku}")
+        # shortcut: browsers slow a hidden tab's timer to once a minute, so a page closed under 90 s ago counts as open
+        if saved and time.monotonic() - self.seen > 90:
+            return {"skipped": "No viewer page is open"}
+        with self.refresh_lock:
+            sku, files, live = self.sku, self.files(), self.live_dir()
+            if "HP" not in files:
+                raise ValueError("Click Export & Preview in Blender once, so the viewer has the mesh")
+            if not painter_running(sku):
+                raise ValueError("This job's Painter isn't open. Open it with Shift+Q > Painter in Blender")
+            start = time.monotonic()
+            live.mkdir(parents=True, exist_ok=True)
+            r = link_call(read_session(sku)["painter_link_port"], "/export",
+                          {"folder": str(live / "Textures"), "preset": self.preset}, timeout=620)
+            if not r["project"].lower().startswith(sku.lower()):
+                raise ValueError(f"Painter has {r['project'] or 'an unsaved project'} open, not {sku}")
+            bare = painter_glb(files["HP"], r["files"], r["project"], live / f"{sku}_Painter.glb")
+            return {"file": "Painter", "seconds": round(time.monotonic() - start, 1), "materials_without_textures": bare}
 
     def info(self) -> dict:
         """What there is to compare: GLBs with their materials and textures, and the reference images."""
@@ -314,7 +451,9 @@ class GlbViewer:
     def render(self, file: str = "HP", view: str = "front", w: str = "1000", h: str = "1000") -> bytes:
         """PNG of a GLB, drawn by viewer.html in a hidden browser window, so it looks the same as the page."""
         if file not in self.files():
-            raise ValueError(f"No {self.sku}_{file}.glb. Export it in Blender first: bpy.ops.mz.export_glb()")
+            raise ValueError(f"No {self.sku}_{file}.glb. "
+                             + ("Call /refresh first" if file == "Painter" else
+                                "Export it in Blender first: bpy.ops.mz.export_glb()"))
         if view not in VIEWS:
             raise ValueError(f"view must be one of: {', '.join(VIEWS)}")
         size = [int(w), int(h)]
@@ -351,6 +490,9 @@ class GlbViewer:
         """(content type, body) of a page address, None when there is no such page. ValueError: a wrong request."""
         if path == "/render":
             return "image/png", self.render(**{k: query[k] for k in ("file", "view", "w", "h") if k in query})
+        if path == "/refresh":
+            return "application/json", json.dumps(
+                self.refresh(**{k: query[k] for k in ("sku", "saved") if k in query})).encode()
         if path == "/color":
             return "application/json", json.dumps(
                 self.color(**{k: query[k] for k in ("image", "box") if k in query})).encode()
@@ -481,30 +623,43 @@ def find_wt() -> str:
 
 
 def claude_notes(sku: str) -> Path:
-    """What the job's Claude is told about the GLB viewer. The port is read when used: a restarted Blender gets another."""
+    """What the job's Claude is told: the GLB viewer's addresses and how to check and fix materials with them."""
     p = sessions_dir() / f"{sku}.claude.md"
-    p.write_text(f"""# GLB viewer of {sku}
+    p.write_text(f"""# Checking and fixing the materials of {sku}
 
-This job's Blender serves its exported GLBs over HTTP, lit exactly like the CMS's 3JS tab that QA looks at. Use it to
-compare the model with the reference photos (colour, roughness, pattern, shape, logos).
-
-Address: http://127.0.0.1:PORT, where PORT is `viewer_port` in `{session_path(sku)}`. Read it each time.
+This job's Blender serves its GLBs over HTTP, lit exactly like the CMS's 3JS tab that QA looks at.
+Address: http://127.0.0.1:PORT, where PORT is `viewer_port` in `{session_path(sku)}`. Read it each time, a restarted
+Blender gets another.
 
 - `GET /info`: JSON with the job folder, GLB paths, materials, textures, AO, the view names and the reference images.
-- `GET /render?file=HP&view=front&w=1000&h=1000`: PNG. file is HP or LP. view is one of {", ".join(VIEWS)}.
+- `GET /refresh`: takes the textures of this job's open Painter project as they are now, saved or not, and puts them on
+  the exported mesh. Only writes the viewer's own cache: it saves no project and changes no job or delivery file, so it
+  is not a texture export in the sense of any "don't export" rule. Open viewer pages reload themselves.
+- `GET /render?file=Painter&view=front&w=1000&h=1000`: PNG. file is Painter (the last /refresh), HP or LP (the GLBs
+  exported from Blender). view is one of {", ".join(VIEWS)}.
 - `GET /color?image=PATH&box=LEFT,TOP,RIGHT,BOTTOM`: average sRGB colour of part of an image in the job folder.
   PATH is relative to the job folder; box is in fractions of the image, 0 to 1, from the top left.
 
-How to compare:
-1. After a change in Blender, export again with the Blender MCP: `bpy.ops.mz.export_glb()`. It writes both GLBs.
-2. Save renders in the job's `Renders` folder, for example
-   `curl.exe -f --create-dirs -o "<job>/Renders/front.png" "http://127.0.0.1:PORT/render?view=front"`.
-   On an error, run it without `-f -o` to read the reason.
-3. Look at the render and at the reference photo that shows the same side.
-4. Pick the same spot of the same material in both, away from highlights and shadows, and ask `/color` for each.
+Save renders in the job's `Renders` folder, for example
+`curl.exe -f --create-dirs -o "<job>/Renders/before_front.png" "http://127.0.0.1:PORT/render?file=Painter&view=front"`.
+On an error, run it without `-f -o` to read the reason. Renders leave out the viewer's axis lines.
 
+When the user asks you to check or fix the materials, colours or textures:
+1. Call `/refresh`, then render front, back, left and three-quarter as `before_<view>.png`. Look at each one.
+2. Compare each material's colour, roughness and shine with the reference photos that show the same side. For colour,
+   pick the same spot of the same material in both, away from highlights and shadows, and ask `/color` for each. Judge
+   roughness and shine by the size and sharpness of the highlights. List what is off, with numbers.
+3. If the user asked for a fix, make it in Painter with the substance-painter MCP tools, only on the layers of that
+   material. Note each old value. Never touch the UVs or the mesh, never export into the job folder, do not save.
+4. `/refresh`, render again as `after_<view>.png` and compare. Repeat until it matches; after two tries on the same
+   thing without getting closer, stop and say so.
+5. Show the user before and after side by side with the changed layers and their old and new values, and wait for their
+   OK before saving the Painter project.
+
+If the substance-painter tools are missing or do not answer, say so: Painter must be opened with Shift+Q > Painter.
 Photos have their own lighting and white balance, so use the numbers for direction (lighter, warmer, more saturated)
-and to compare parts with each other, not as an exact target. Renders leave out the viewer's axis lines.
+and to compare parts with each other, not as an exact target.
+After a change in Blender, `bpy.ops.mz.export_glb()` writes new HP and LP GLBs to the delivery folder: ask first.
 """, encoding="utf-8")
     return p
 
