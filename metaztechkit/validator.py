@@ -1,4 +1,4 @@
-"""MetaZtech Studio Validator v2 (19 checks including local LP GLB <= 15 MB probe) & ZIP Packer."""
+"""MetaZtech Studio Validator v2 (21 checks including local LP GLB <= 15 MB probe) & ZIP Packer."""
 from __future__ import annotations
 
 import json
@@ -26,6 +26,8 @@ MAX_LP_GLB_MB = 15.0
 MAX_HP_GLB_MB = 50.0
 HP_TEXTURE_PX = 4096
 LP_TEXTURE_PX = 2048
+# Where Blender's FBX exporter puts each map on a material
+FBX_SLOTS = {"BaseColor": b"DiffuseColor", "Metalness": b"ReflectionFactor", "Roughness": b"ShininessExponent", "Normal": b"NormalMap"}
 LEFT_OUT_HELP = "Show and select them, or turn on 'Disable in Viewports' for meshes that are not part of the product."
 
 
@@ -64,17 +66,66 @@ def _only_selected(objs: list[bpy.types.Object]):
 
 
 @contextmanager
-def _textures_connected(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str):
-    """Connect <SKU>/Textures to materials that have no image yet, then put the materials back as they were."""
+def _single_mesh(objs: list[bpy.types.Object], sku: str):
+    """One temporary mesh named <SKU> joined from copies of objs. The parts in the scene stay separate: the Painter
+    geometry masks need their names."""
+    bare = [o.name for o in objs if not any(s.material for s in o.material_slots)]
+    if bare and len(bare) < len(objs):
+        # Joined, they would take over the first material of another part
+        raise ValueError(f"Give these a material first: {', '.join(bare[:8])}")
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    layer = bpy.context.view_layer
+    meshes, renamed = [], []
+    try:
+        for o in objs:
+            eo = o.evaluated_get(depsgraph)
+            me = bpy.data.meshes.new_from_object(eo, preserve_all_data_layers=True, depsgraph=depsgraph)
+            meshes.append(me)
+            me.transform(eo.matrix_world)
+            if eo.matrix_world.determinant() < 0:
+                me.flip_normals()
+            if len(me.uv_layers) == 1:
+                me.uv_layers[0].name = "UVMap"  # joining keeps one UV map per name
+        for data in (bpy.data.objects, bpy.data.meshes):
+            if sku in data:
+                renamed.append(data[sku])
+                data[sku].name = "_MZ_renamed"
+        bpy.ops.object.select_all(action="DESELECT")
+        copies = [bpy.data.objects.new("_MZ_joined", me) for me in meshes]
+        for c in copies:
+            bpy.context.scene.collection.objects.link(c)
+            c.select_set(True)
+        layer.objects.active = copies[0]
+        if len(copies) > 1:
+            bpy.ops.object.join()
+        one = layer.objects.active
+        one.name = one.data.name = sku
+        yield one
+    finally:
+        for me in meshes:
+            bpy.data.meshes.remove(me)  # takes its object with it
+        for data in renamed:
+            data.name = sku
+
+
+@contextmanager
+def _textures_connected(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str, force: bool = False):
+    """Connect <SKU>/Textures to materials that have no image yet, then put the materials back as they were.
+
+    force: to every material, straight into the shader. The FBX exporter skips an image behind another node, such as
+    the AO Multiply.
+    """
     temp_nodes = []
     cut_links = []  # the user's own links that the temporary textures replace
 
     try:
         if textures_dir and textures_dir.exists():
+            seen = set()
             for o in objs:
                 for mat in o.data.materials:
-                    if not mat:
+                    if not mat or mat in seen:
                         continue
+                    seen.add(mat)
                     if hasattr(mat, "use_nodes") and not mat.use_nodes:
                         try:
                             mat.use_nodes = True
@@ -84,7 +135,7 @@ def _textures_connected(objs: list[bpy.types.Object], textures_dir: Path | None,
                     if not nt:
                         continue
                     has_tex = any(n.type == "TEX_IMAGE" and n.image for n in nt.nodes)
-                    if has_tex:
+                    if has_tex and not force:
                         continue
                     bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
                     if not bsdf:
@@ -181,7 +232,7 @@ def _cms_glb(src: Path, dest: Path, max_px: int) -> None:
 
 
 def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> tuple[float, float]:
-    """Write <SKU>_HP.glb (4K textures at most) and _LP.glb (same mesh, 2K textures) in the job folder, like the
+    """Write <SKU>_HP.glb (4K textures at most) and _LP.glb (same single mesh, 2K textures) in the job folder, like the
     CMS's own pair. Not in <SKU>/, which must hold only the FBX and Textures/.
 
     AO is not in them, as in the CMS's GLBs: the exporter takes BaseColor alone from the AO Multiply node.
@@ -191,7 +242,7 @@ def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> 
     job_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=job_dir) as td:
         hp, lp = Path(td) / f"{sku}_HP.glb", Path(td) / f"{sku}_LP.glb"
-        with _textures_connected(objs, deliv_dir / "Textures", sku), _only_selected(objs):
+        with _only_selected(objs), _single_mesh(objs, sku) as one, _textures_connected([one], deliv_dir / "Textures", sku):
             _export_glb(hp, export_image_format="AUTO")
         _cms_glb(hp, lp, LP_TEXTURE_PX)
         _cms_glb(hp, hp, HP_TEXTURE_PX)
@@ -246,6 +297,44 @@ def _check_zip(zip_path: Path, deliv_dir: Path, sku: str, materials: list[str], 
     if model != model_checksum(objs):
         return "WARN", f"The model changed after {sku}.zip was packed. Pack it again."
     return "PASS", f"{sku}.zip matches the model and the deliverable folder ({size})"
+
+
+def inspect_fbx(path: Path) -> tuple[list[str], dict[str, dict[bytes, str]]]:
+    """What the file really holds: mesh names, and per material the texture file name in each slot."""
+    from io_scene_fbx import parse_fbx
+
+    root, _ = parse_fbx.parse(str(path))
+    parts = {e.id: e for e in root.elems}
+    meshes, mats, files = [], {}, {}
+    for e in parts[b"Objects"].elems:
+        name = e.props[1].split(b"\0")[0].decode("utf-8", "replace") if len(e.props) > 1 else ""
+        if e.id == b"Model" and e.props[2] == b"Mesh":
+            meshes.append(name)
+        elif e.id == b"Material":
+            mats[e.props[0]] = (name, {})
+        elif e.id == b"Texture":
+            rel = next((s.props[0] for s in e.elems if s.id == b"RelativeFilename"), b"")
+            files[e.props[0]] = re.split(r"[\\/]", rel.decode("utf-8", "replace"))[-1]
+    for c in parts[b"Connections"].elems:
+        if c.props[0] == b"OP" and c.props[1] in files and c.props[2] in mats:
+            mats[c.props[2]][1][c.props[3]] = files[c.props[1]]
+    return meshes, dict(mats.values())
+
+
+def fbx_problems(path: Path, sku: str) -> tuple[str, str]:
+    """The two hard rules, read back from the FBX: (single-mesh problem, material problem), "" when kept."""
+    try:
+        meshes, mats = inspect_fbx(path)
+    except Exception as exc:  # noqa: BLE001
+        return (f"{path.name} can't be read: {exc}",) * 2
+    mesh = "" if meshes == [sku] else f"must hold one mesh named {sku}, has {len(meshes)}: {', '.join(meshes[:4])}"
+    bad = []
+    for name, slots in mats.items():
+        miss = [k for k, slot in FBX_SLOTS.items() if slots.get(slot) != f"{sku}_{name}_{k}.png"]
+        if miss:
+            bad.append(f"{name}: {', '.join(miss)}")
+    material = "" if mats and not bad else f"textures not connected: {'; '.join(bad)}" if bad else "no materials"
+    return mesh, material
 
 
 def deliverable_extras(job_dir: Path, sku: str) -> list[Path]:
@@ -320,7 +409,7 @@ def run_validator_v2(
     target_dims_in: tuple[float, float, float] | None = None,
     run_glb_probe: bool = True,
 ) -> dict:
-    """Run all 19 MetaZtech v2 QA checks and write <SKU>_qa_report_v2.json."""
+    """Run all 21 MetaZtech v2 QA checks and write <SKU>_qa_report_v2.json."""
     checks: list[dict] = []
 
     def add(cid: str, cat: str, label: str, status: str, detail: str) -> None:
@@ -539,7 +628,19 @@ def run_validator_v2(
     else:
         add("required_shots", "CMS_MIRROR", "Required Screenshots", "PASS", "All 3 present (_BB.png, _DF.png, _UV.png)")
 
-    # 19. ZIP Integrity
+    # 19-20. Hard rules, read from the delivered FBX itself
+    rules = (("single_mesh", "Single Mesh (FBX)", f"One mesh named {sku}"),
+             ("fbx_materials", "FBX Materials", "Every material has its Base Color, Metalness, Roughness and Normal textures"))
+    problems = fbx_problems(fbx_path, sku) if fbx_path.exists() else None
+    for i, (cid, label, good) in enumerate(rules):
+        if problems is None:
+            add(cid, "DELIVERABLE", label, "WARN", f"{sku}.fbx not exported yet")
+        elif problems[i]:
+            add(cid, "DELIVERABLE", label, "FAIL", f"{sku}.fbx {problems[i]}. Export FBX & Pack ZIP again.")
+        else:
+            add(cid, "DELIVERABLE", label, "PASS", good)
+
+    # 21. ZIP Integrity
     if not zip_path.exists():
         add("zip_verify", "PACKAGE", "ZIP Integrity", "WARN", f"{sku}.zip not packed yet")
     else:
@@ -786,7 +887,7 @@ def collect_textures(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> t
 
 
 def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: str) -> dict:
-    """Explicit user-triggered export of Maya-aligned <SKU>.fbx and packaging of <SKU>.zip."""
+    """Explicit user-triggered export of Maya-aligned <SKU>.fbx, always one mesh, and packaging of <SKU>.zip."""
     if not objs:
         raise ValueError("No target meshes selected for export.")
 
@@ -798,7 +899,7 @@ def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: st
     textures, packed = collect_textures(objs, job_dir, sku)
     fbx_path = deliv_dir / f"{sku}.fbx"
 
-    with _only_selected(objs):
+    with _only_selected(objs), _single_mesh(objs, sku) as one, _textures_connected([one], deliv_dir / "Textures", sku, force=True):
         bpy.ops.export_scene.fbx(
             filepath=str(fbx_path),
             use_selection=True,
@@ -811,6 +912,10 @@ def export_fbx_and_pack_zip(objs: list[bpy.types.Object], job_dir: Path, sku: st
             mesh_smooth_type="FACE",
             path_mode="AUTO",
         )
+
+    broken = [p for p in fbx_problems(fbx_path, sku) if p]
+    if broken:
+        raise ValueError(f"ZIP not made. {sku}.fbx {'; '.join(broken)}")
 
     zip_path = job_dir / f"{sku}.zip"
     draft = job_dir / f"{sku}.zip.part"  # a failed pack keeps the previous ZIP

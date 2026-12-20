@@ -2,15 +2,18 @@
 import os
 import sys
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
 import bpy
+from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import metaztechkit
 from metaztechkit.alignment import snap_objects_to_mount
-from metaztechkit.validator import CORE_MAPS, _build_temp_glb_sizes_mb, export_fbx_and_pack_zip, run_validator_v2
+from metaztechkit.validator import (CORE_MAPS, _build_temp_glb_sizes_mb, export_fbx_and_pack_zip, export_glbs, fbx_problems,
+                                    run_validator_v2)
 
 SKU = "TEST001"
 SOCKETS = {"BaseColor": "Base Color", "Metalness": "Metallic", "Roughness": "Roughness"}
@@ -204,7 +207,8 @@ def never_leaves_parts_out(job, other):
     export_fbx_and_pack_zip([a, b], job, SKU)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.fbx(filepath=str(job / SKU / f"{SKU}.fbx"))
-    assert sum(o.type == "MESH" for o in bpy.data.objects) == 2
+    one = [o for o in bpy.data.objects if o.type == "MESH"]
+    assert len(one) == 1 and len(one[0].data.polygons) == 12, "both parts, in one mesh"
 
 
 def zip_check(job, other):
@@ -292,7 +296,81 @@ def packs_from_edit_mode(job, other):
     metaztechkit.unregister()
 
 
-for f in (from_material, from_job_folder, fix_names_in_place, shared_image, newer_wins, missing_map, operator_reports,
+def delivers_one_textured_mesh(job, other):
+    """Hard rules: one mesh named after the SKU, its maps connected even behind an AO Multiply, the scene untouched."""
+    a = scene("Wood", "Steel")
+    for p in a.data.polygons:
+        p.material_index = p.index % 2
+    a.data.uv_layers[0].name = "Odd"
+    a.data.normals_split_custom_set([(0.6, 0, 0.8)] * len(a.data.loops))
+    bpy.ops.mesh.primitive_cube_add(location=(3, 0, 1))
+    b = bpy.context.object
+    b.name = SKU  # a part may already have the name
+    b.scale.x = -0.5
+    b.modifiers.new("Bevel", "BEVEL")
+    b.data.materials.append(a.data.materials[1])
+    for m in a.data.materials:
+        nt = m.node_tree
+        for k in CORE_MAPS:
+            link(m, make_img(other / f"{m.name}_{k}.png"), {**SOCKETS, "Normal": "Normal"}.get(k))
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        base = bsdf.inputs["Base Color"].links[0].from_node
+        mix = nt.nodes.new("ShaderNodeMix")
+        mix.data_type, mix.blend_type = "RGBA", "MULTIPLY"
+        nt.links.new(base.outputs["Color"], next(i for i in mix.inputs if i.identifier == "A_Color"))
+        nt.links.new(next(o for o in mix.outputs if o.identifier == "Result_Color"), bsdf.inputs["Base Color"])
+
+    def state():
+        return (sorted((o.name, o.data.name, o.select_get()) for o in bpy.data.objects), sorted(m.name for m in bpy.data.meshes),
+                sorted((m.name, l.from_node.name, l.to_node.name, l.to_socket.name) for m in bpy.data.materials for l in m.node_tree.links),
+                bpy.context.view_layer.objects.active.name)
+
+    before = state()
+    export_fbx_and_pack_zip([a, b], job, SKU)
+    export_glbs([a, b], job, SKU, threading.Lock())
+    assert state() == before, state()
+    fbx = job / SKU / f"{SKU}.fbx"
+    assert fbx_problems(fbx, SKU) == ("", ""), fbx_problems(fbx, SKU)
+    assert check(a, job, "single_mesh")[0] == check(a, job, "fbx_materials")[0] == "PASS"
+    for f in (fbx, job / f"{SKU}_HP.glb", job / f"{SKU}_LP.glb"):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        (bpy.ops.import_scene.fbx if f.suffix == ".fbx" else bpy.ops.import_scene.gltf)(filepath=str(f))
+        one = [o for o in bpy.data.objects if o.type == "MESH"]
+        assert [o.name for o in one] == [SKU] and len(one[0].data.uv_layers) == 1, (f.name, one)
+        co = [one[0].matrix_world @ v.co for v in one[0].data.vertices]
+        size = [round(max(c[i] for c in co) - min(c[i] for c in co), 2) for i in range(3)]
+        assert size == [4.5, 2, 3], (f.name, size)
+        assert {m.name for m in one[0].data.materials} == {"Wood", "Steel"}
+        for m in one[0].data.materials:
+            bsdf = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+            assert bsdf.inputs["Base Color"].links and bsdf.inputs["Roughness"].links, (f.name, m.name)
+        for p in one[0].data.polygons:
+            c = one[0].matrix_world @ p.center
+            if c.x > 2:  # the mirrored part must not be inside out
+                n = one[0].matrix_world.to_3x3() @ p.normal
+                assert n.dot(c - Vector((3, 0, 1))) > 0, f.name
+
+
+def hard_rules_fail_loudly(job, other):
+    """An FBX with two meshes and no textures fails both checks, and a part without a material is refused."""
+    a = textured(job, other)
+    export_fbx_and_pack_zip([a], job, SKU)
+    bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0))
+    b = bpy.context.object
+    b.name = "Bare"
+    refuses(lambda: export_fbx_and_pack_zip([a, b], job, SKU), "Bare", "material")
+    assert not bpy.data.objects.get(SKU), "no temporary mesh left behind"
+    a.select_set(True)
+    bpy.ops.export_scene.fbx(filepath=str(job / SKU / f"{SKU}.fbx"), use_selection=True)
+    assert "2" in check(a, job, "single_mesh")[1] and check(a, job, "single_mesh")[0] == "FAIL"
+    for n in [n for n in a.data.materials[0].node_tree.nodes if n.type == "TEX_IMAGE"]:
+        a.data.materials[0].node_tree.nodes.remove(n)
+    bpy.ops.export_scene.fbx(filepath=str(job / SKU / f"{SKU}.fbx"), use_selection=True)
+    status, detail = check(a, job, "fbx_materials")
+    assert status == "FAIL" and "BaseColor" in detail, detail
+
+
+for f in (delivers_one_textured_mesh, hard_rules_fail_loudly, from_material, from_job_folder, fix_names_in_place, shared_image, newer_wins, missing_map, operator_reports,
           never_leaves_parts_out, zip_check, packed_edit_reaches_zip, lying_down_fails, size_probe_keeps_material,
           packs_from_edit_mode):
     run(f.__name__, f)

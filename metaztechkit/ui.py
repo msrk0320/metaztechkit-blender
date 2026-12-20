@@ -316,7 +316,7 @@ class MZ_OT_fix_deliverable(bpy.types.Operator):
 class MZ_OT_validate_v2(bpy.types.Operator):
     bl_idname = "mz.validate_v2"
     bl_label = "Run Validator v2 (+ LP GLB Probe)"
-    bl_description = "Run all 19 MetaZtech v2 QA checks including local LP GLB <= 15 MB size probe"
+    bl_description = "Run all 21 MetaZtech v2 QA checks including local LP GLB <= 15 MB size probe"
 
     run_glb_probe: BoolProperty(default=True)
 
@@ -359,7 +359,7 @@ class MZ_OT_validate_v2(bpy.types.Operator):
 class MZ_OT_export_and_pack(bpy.types.Operator):
     bl_idname = "mz.export_and_pack"
     bl_label = "Export FBX & Pack ZIP"
-    bl_description = "Export Maya-aligned <SKU>.fbx into <SKU>/ and pack <SKU>.zip with exactly named Textures/<SKU>_<Material>_<Map>.png"
+    bl_description = "Export Maya-aligned <SKU>.fbx, all parts joined into one mesh, into <SKU>/ and pack <SKU>.zip with exactly named Textures/<SKU>_<Material>_<Map>.png"
 
     def execute(self, context):
         objs = _targets(context)
@@ -486,7 +486,7 @@ def _draw_fix(box, ch) -> None:
     elif ch.check_id == "required_shots":
         op = box.operator("mz.capture_sheet", text="Capture missing", icon="RESTRICT_RENDER_OFF")
         op.kind, op.missing_only = "ALL", True
-    elif ch.check_id == "zip_verify" or (ch.check_id == "fbx_size" and ch.status == "WARN"):
+    elif ch.check_id in ("zip_verify", "single_mesh", "fbx_materials") or (ch.check_id == "fbx_size" and ch.status == "WARN"):
         box.operator("mz.export_and_pack", text="Export FBX & Pack ZIP again", icon="PACKAGE")
 
 

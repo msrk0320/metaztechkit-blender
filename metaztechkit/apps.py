@@ -502,7 +502,7 @@ def _show_glbs(folder: Path, sku: str) -> bool:
 class MZ_OT_export_glb(_JobOp, bpy.types.Operator):
     bl_idname = "mz.export_glb"
     bl_label = "Export GLB (HP + LP)"
-    bl_description = ("Export the selected meshes, or the whole product, as <SKU>_HP.glb (up to 4K textures) and "
+    bl_description = ("Export the selected meshes, or the whole product, joined into one mesh, as <SKU>_HP.glb (up to 4K textures) and "
                       "<SKU>_LP.glb (2K textures) in the job folder")
 
     preview: BoolProperty(name="Preview", default=False, options={"SKIP_SAVE"})

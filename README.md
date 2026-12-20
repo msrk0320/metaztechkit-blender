@@ -1,6 +1,6 @@
 # MetaZtech Kit (Blender 5.2+ Extension)
 
-Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA captures (`_BB`, `_DF`, `_UV`), Validator v2 (19 checks + dual LP/HP GLB size probes), and FBX/ZIP packaging.
+Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA captures (`_BB`, `_DF`, `_UV`), Validator v2 (21 checks + dual LP/HP GLB size probes), and FBX/ZIP packaging.
 
 ## Shift+Q pie (3D View)
 
@@ -11,6 +11,12 @@ Blender extension for 3D product modeling alignment, guides, mesh hygiene, QA ca
 | Bottom | **PureRef board** (`<SKU>.pur`) |
 | Top | **Job folder** |
 | Sidebar (MetaZtech > 6) | **Send to Painter**, **Update Painter** (reload the mesh, paint kept), **Bake in Painter**, **Load Textures** (export with the `MetaExp 4 5 19` preset into `<SKU>\Textures` and connect them), **Load from Textures folder** (connect what is already there, without Painter) |
+
+## Delivery rules (hard)
+
+- `<SKU>.fbx`, `<SKU>_HP.glb` and `<SKU>_LP.glb` always hold **one mesh named `<SKU>`**. It is joined from copies at export, so the parts in the .blend and in `<SKU>_painter.fbx` stay separate for Painter geometry masks.
+- Every material in the FBX is connected to its own Base Color, Metalness, Roughness and Normal file from `<SKU>\Textures`.
+- Both are read back from the written FBX. If one is broken, no ZIP is made, and the validator fails.
 
 ## GLB Viewer (its own sidebar tab)
 
