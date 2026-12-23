@@ -30,7 +30,8 @@ BAKERS = (("Normal", "Normal"), ("WorldSpaceNormal", "World Space Normal"), ("ID
 # Export preset map name -> (Principled BSDF input, colour space). AO is multiplied into Base Color (_mix_occlusion).
 MAPS = {"BaseColor": ("Base Color", "sRGB"), "Roughness": ("Roughness", "Non-Color"),
         "Metalness": ("Metallic", "Non-Color"), "Normal": ("Normal", "Non-Color"),
-        "Occlusion": (None, "Non-Color")}
+        "Occlusion": (None, "Non-Color"), "Opacity": ("Alpha", "Non-Color"),
+        "Emissive": ("Emission Color", "sRGB")}
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff"}
 NODE_PREFIX = "MZ_"
 
@@ -421,8 +422,43 @@ def _hook_textures(files: list[str], project: str) -> tuple[int, list[str]]:
                 nm.location = (bsdf.location.x - 250, node.location.y)
                 nt.links.new(node.outputs["Color"], nm.inputs["Color"])
                 nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+            elif socket == "Alpha":
+                # Auto-detect cutout (MASK) vs translucent glass (BLEND) from the Opacity image.
+                # Blender 5.2 glTF exporter emits alphaMode="MASK" (keeping depthWrite=true so 3JS never Z-sorts
+                # opaque meshes wrong) only when Alpha is driven by Math(GREATER_THAN, 0.5) / ROUND.
+                is_translucent = False
+                try:
+                    import numpy as _np
+                    w_i, h_i = img.size[0], img.size[1]
+                    if w_i > 0 and h_i > 0:
+                        px = _np.empty(w_i * h_i * 4, dtype=_np.float32)
+                        img.pixels.foreach_get(px)
+                        r_ch = px[0::4]
+                        mid_ratio = float(_np.mean((r_ch > 0.08) & (r_ch < 0.92)))
+                        is_translucent = mid_ratio > 0.01
+                except Exception:
+                    is_translucent = False
+                old_clip = nt.nodes.get(NODE_PREFIX + "AlphaClip")
+                if is_translucent:
+                    if old_clip:
+                        nt.nodes.remove(old_clip)
+                    nt.links.new(node.outputs["Color"], bsdf.inputs["Alpha"])
+                    if hasattr(mat, "blend_method"):
+                        mat.blend_method = "BLEND"
+                else:
+                    clip = old_clip or nt.nodes.new("ShaderNodeMath")
+                    clip.name = clip.label = NODE_PREFIX + "AlphaClip"
+                    clip.operation = "GREATER_THAN"
+                    clip.inputs[1].default_value = 0.5
+                    clip.location = (bsdf.location.x - 250, node.location.y)
+                    nt.links.new(node.outputs["Color"], clip.inputs[0])
+                    nt.links.new(clip.outputs["Value"], bsdf.inputs["Alpha"])
+                    if hasattr(mat, "blend_method"):
+                        mat.blend_method = "CLIP"
             elif socket:
                 nt.links.new(node.outputs["Color"], bsdf.inputs[socket])
+                if socket == "Emission Color" and "Emission Strength" in bsdf.inputs:
+                    bsdf.inputs["Emission Strength"].default_value = 1.0
             linked += 1
         if "Occlusion" in maps and "BaseColor" in maps:
             _mix_occlusion(nt, nt.nodes[NODE_PREFIX + "Occlusion"], nt.nodes[NODE_PREFIX + "BaseColor"], bsdf)

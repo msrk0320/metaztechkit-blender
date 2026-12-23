@@ -22,7 +22,7 @@ def all_meshes(context: bpy.types.Context) -> list[bpy.types.Object]:
     """Every product mesh. Guides, *_HP meshes and anything disabled or excluded in the Outliner are not part of it."""
     return [
         o for o in context.view_layer.objects
-        if o.type == "MESH" and not o.hide_viewport and not _is_guide(o) and not o.name.endswith("_HP")
+        if o and o.type == "MESH" and not o.hide_viewport and not _is_guide(o) and not o.name.endswith("_HP")
     ]
 
 

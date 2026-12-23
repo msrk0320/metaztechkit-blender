@@ -47,6 +47,7 @@ class MZKitProperties(bpy.types.PropertyGroup):
             ("Simple", "Simple (200k)", ""),
             ("Medium", "Medium (200k)", ""),
             ("Complex", "Complex (400k)", ""),
+            ("Super Complex", "Super Complex (400k)", ""),
             ("Super Complex-1", "Super Complex-1 (400k)", ""),
         ],
         default="Medium",
@@ -452,7 +453,7 @@ class MZ_PT_hygiene(bpy.types.Panel):
             box = layout.box()
             box.label(text=f"Target Meshes: {len(objs)} ({objs[0].name})")
             p = context.scene.mz_kit
-            cap = 400000 if p.complexity in ("Complex", "Super Complex-1") else 200000
+            cap = 400000 if "complex" in p.complexity.lower() else 200000
             tris = sum(len(o.data.loops) - 2 * len(o.data.polygons) for o in objs)
             box.label(text=f"Base Tris: {tris:,} / {cap:,}", icon="MESH_DATA")
 

@@ -16,7 +16,7 @@ import bpy
 
 from .alignment import not_delivered, to_object_mode
 from .hygiene import inspect_meshes, model_checksum
-from .links import glb_bytes, read_glb
+from .links import glb_bytes, newest_spp, read_glb
 
 CORE_MAPS = ["BaseColor", "Metalness", "Normal", "Occlusion", "Roughness"]
 OPTIONAL_MAPS = ["Opacity", "Emissive", "Height"]
@@ -408,15 +408,16 @@ def run_validator_v2(
     complexity: str = "Medium",
     target_dims_in: tuple[float, float, float] | None = None,
     run_glb_probe: bool = True,
+    strict_submission: bool = False,
 ) -> dict:
-    """Run all 21 MetaZtech v2 QA checks and write <SKU>_qa_report_v2.json."""
+    """Run all 23 MetaZtech v2.1 QA checks (21 core + Single 4K Material + .spp deliverable) and write <SKU>_qa_report_v2.json."""
     checks: list[dict] = []
 
     def add(cid: str, cat: str, label: str, status: str, detail: str) -> None:
         checks.append({"check_id": cid, "category": cat, "label": label, "status": status, "detail": detail})
 
     geo = inspect_meshes(objs)
-    poly_cap = 400000 if complexity in ("Complex", "Super Complex-1") else 200000
+    poly_cap = 400000 if "complex" in (complexity or "").lower() else 200000
 
     deliv_dir = job_dir / sku
     fbx_path = deliv_dir / f"{sku}.fbx"
@@ -647,6 +648,35 @@ def run_validator_v2(
         status, detail = _check_zip(zip_path, deliv_dir, sku, geo["materials"], objs)
         add("zip_verify", "PACKAGE", "ZIP Integrity", status, detail)
 
+    # 22. Single 4K Material Check (v2.1 submission guideline)
+    sev = "FAIL" if strict_submission else "WARN"
+    mat_count = len(geo["materials"])
+    with_glass = set(geo["materials"]) == {"Mat", "Glass"}  # A product with see-through parts needs a second one
+    if mat_count != 1 and not with_glass:
+        add("single_mat_4k", "DELIVERABLE", "Single 4K Material", sev,
+            f"Submission requires 1 material, or Mat and Glass (found {mat_count}: {', '.join(geo['materials'][:4])})")
+    elif not tex_imgs:
+        add("single_mat_4k", "DELIVERABLE", "Single 4K Material", sev,
+            f"Material {', '.join(geo['materials'])} OK, but 4K textures not exported yet")
+    else:
+        non_4k = [f"{p.name}({_read_png_dimensions(p)})" for p in tex_imgs if _read_png_dimensions(p) != (4096, 4096)]
+        if non_4k:
+            add("single_mat_4k", "DELIVERABLE", "Single 4K Material", sev,
+                f"Expected 4096x4096 PNGs: {', '.join(non_4k[:4])}")
+        else:
+            add("single_mat_4k", "DELIVERABLE", "Single 4K Material", "PASS",
+                f"{mat_count} material(s) ({', '.join(geo['materials'])}) with {len(tex_imgs)}x 4096x4096 PNGs")
+
+    # 23. Substance Painter (.spp) Deliverable Check (v2.1)
+    spp_file = newest_spp(job_dir, sku)
+    if spp_file and spp_file.stat().st_size > 0:
+        spp_mb = spp_file.stat().st_size / (1024 * 1024)
+        add("spp_deliverable", "DELIVERABLE", "Substance Painter (.spp)", "PASS",
+            f"{spp_file.name} ({spp_mb:.1f} MB)")
+    else:
+        add("spp_deliverable", "DELIVERABLE", "Substance Painter (.spp)", sev,
+            f"Missing Substance Saves/{sku}.spp")
+
     counts = {
         "PASS": sum(1 for c in checks if c["status"] == "PASS"),
         "WARN": sum(1 for c in checks if c["status"] == "WARN"),
@@ -657,7 +687,7 @@ def run_validator_v2(
 
     report = {
         "tool": "MetaZtechKit Validator",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "sku_id": sku,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "overall": overall,

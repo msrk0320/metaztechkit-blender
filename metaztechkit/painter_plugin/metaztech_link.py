@@ -372,12 +372,19 @@ def _open(data):
         if project.needs_saving():
             return "The open Painter project has unsaved changes. Save or close it first."
         project.close()
+    kwargs = {"default_texture_resolution": 2 ** size, "import_cameras": False}
+    nf = (data.get("normal_format") or "").strip().lower()
+    if nf == "opengl" and hasattr(project, "NormalMapFormat"):
+        kwargs["normal_map_format"] = project.NormalMapFormat.OpenGL
+    elif nf == "directx" and hasattr(project, "NormalMapFormat"):
+        kwargs["normal_map_format"] = project.NormalMapFormat.DirectX
     try:
-        settings = project.Settings(default_texture_resolution=2 ** size, import_cameras=False)
+        settings = project.Settings(**kwargs)
     except TypeError:  # an older Painter without these options: sizes are set after the load
         settings = project.Settings()
     project.create(mesh_file_path=mesh, settings=settings)  # no template: Painter's default + color profile
-    _show_window()
+    if not data.get("silent"):
+        _show_window()
 
     def loaded():
         _set_size(size)
@@ -462,10 +469,11 @@ def _bake(data):
             ui.switch_to_mode(ui.UIMode.Edition)
         except Exception:
             pass
-        if ok:
-            _message("Baked %d texture set(s) at %d px. Check the maps, then save (Ctrl+S)." % (len(sets_all), 2 ** size))
-        else:
-            _message("Baking failed or was stopped.", error=True)
+        if not data.get("silent"):
+            if ok:
+                _message("Baked %d texture set(s) at %d px. Check the maps, then save (Ctrl+S)." % (len(sets_all), 2 ** size))
+            else:
+                _message("Baking failed or was stopped.", error=True)
 
     sets_all = list(sets)
 
@@ -533,8 +541,13 @@ def _export(data):
 
 def _status(_data):
     is_open = project.is_open()
-    return {"open": is_open, "file": project.file_path() if is_open else "",
-            "dirty": bool(is_open and project.needs_saving())}
+    return {
+        "open": is_open,
+        "ready": bool((not _busy) and _ready()),
+        "busy": bool(_busy or (is_open and project.is_busy())),
+        "file": project.file_path() if is_open else "",
+        "dirty": bool(is_open and project.needs_saving()),
+    }
 
 
 def _save(_data):

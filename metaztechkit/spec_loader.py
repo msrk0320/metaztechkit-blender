@@ -87,7 +87,7 @@ def apply_job_spec_to_scene(scene: bpy.types.Scene, spec_path: Path) -> dict:
     props.job_name = (job.get("job_name") or "")[:140]
 
     comp = job.get("complexity") or "Medium"
-    if comp in ("Simple", "Medium", "Complex", "Super Complex-1"):
+    if comp in ("Simple", "Medium", "Complex", "Super Complex", "Super Complex-1"):
         props.complexity = comp
     else:
         props.complexity = "Medium"

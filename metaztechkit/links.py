@@ -198,7 +198,7 @@ def find_painter(preferred: str) -> str:
     return find_exe(preferred, rf"%ProgramFiles%\{name}", rf"C:\Tools\{name}") or preferred
 
 
-def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
+def start_painter(sku: str, exe: str, spp: str | None = None, minimized: bool = False) -> int:
     if not Path(exe).is_file():
         raise RuntimeError(f"Painter not found: {exe} (set it in MetaZtech Kit preferences)")
     install_painter_plugin()
@@ -212,8 +212,13 @@ def start_painter(sku: str, exe: str, spp: str | None = None) -> int:
     # Blender sets OCIO to its own colour config; Painter would use it for new projects instead of its default
     env.pop("OCIO", None)
     args = [exe] + ([spp] if spp else [])
+    startupinfo = None
+    if minimized and os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 7  # SW_SHOWMINNOACTIVE (minimized, never steals focus)
     # Painter crashes (Qt WebEngine, 0x80000003) when it inherits C:\Windows\system32 as its working folder
-    p = subprocess.Popen(args, env=env, cwd=str(Path(exe).parent), close_fds=True)
+    p = subprocess.Popen(args, env=env, cwd=str(Path(exe).parent), close_fds=True, startupinfo=startupinfo)
     write_session(sku, painter_pid=p.pid, painter_started=time.strftime("%Y-%m-%dT%H:%M:%S"))
     return p.pid
 
@@ -303,14 +308,21 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
 def average_color(path: Path, box: tuple[float, ...]) -> dict:
     """Average sRGB colour of part of an image. box is left, top, right, bottom as fractions of its size."""
-    import OpenImageIO as oiio  # comes with Blender; unlike bpy it may be used off the main thread
-    src = oiio.ImageInput.open(str(path))
-    if not src:
-        raise ValueError(f"Can't read {path.name}")
     try:
-        px = src.read_image("uint8")
-    finally:
-        src.close()
+        import OpenImageIO as oiio  # comes with Blender; unlike bpy it may be used off the main thread
+    except ImportError:  # the autopilot serves the viewer from plain Python, which has Pillow instead
+        import numpy as np
+        from PIL import Image
+        with Image.open(path) as im:
+            px = np.asarray(im.convert("RGB"))
+    else:
+        src = oiio.ImageInput.open(str(path))
+        if not src:
+            raise ValueError(f"Can't read {path.name}")
+        try:
+            px = src.read_image("uint8")
+        finally:
+            src.close()
     h, w = px.shape[:2]
     x0, y0, x1, y1 = (round(v * n) for v, n in zip(box, (w, h, w, h)))
     if len(box) != 4 or not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
@@ -554,7 +566,7 @@ class GlbViewer:
         return {"sku": self.sku, "port": self.port, "job": str(self.job), "views": VIEWS, "glbs": glbs,
                 "references": refs}
 
-    def render(self, file: str = "HP", view: str = "front", w: str = "1000", h: str = "1000") -> bytes:
+    def render(self, file: str = "HP", view: str = "front", w: str = "1000", h: str = "1000", envRot: str = "0") -> bytes:
         """PNG of a GLB, drawn by viewer.html in a hidden browser window, so it looks the same as the page."""
         if file not in self.files():
             raise ValueError(f"No {self.sku}_{file}.glb. "
@@ -565,6 +577,9 @@ class GlbViewer:
         size = [int(w), int(h)]
         if not all(64 <= n <= 4096 for n in size):
             raise ValueError("w and h must be between 64 and 4096")
+        rot = float(envRot)
+        if not (-100.0 <= rot <= 100.0):
+            raise ValueError("envRot must be a finite number in radians")
         if not self.browser:
             self.browser = find_exe(*(rf"%{d}%\{exe}" for exe in (r"Microsoft\Edge\Application\msedge.exe",
                                                                  r"Google\Chrome\Application\chrome.exe")
@@ -583,8 +598,10 @@ class GlbViewer:
             profile = tempfile.mkdtemp(prefix="mz_render_")
             try:
                 shot = self.shot = {"id": secrets.token_urlsafe(16), "done": threading.Event(), "png": b""}
-                q = urllib.parse.urlencode({"shot": shot["id"], "file": file, "view": view, "w": size[0],
-                                            "h": size[1]})
+                params = {"shot": shot["id"], "file": file, "view": view, "w": size[0], "h": size[1]}
+                if rot != 0.0:
+                    params["envRot"] = f"{rot:.4f}"
+                q = urllib.parse.urlencode(params)
                 tree = _ProcessTree([self.browser, "--headless=new", "--no-first-run", "--no-default-browser-check",
                                      "--disable-extensions", "--disable-background-networking",
                                      f"--user-data-dir={profile}", f"http://127.0.0.1:{self.port}/?{q}"])
@@ -614,7 +631,7 @@ class GlbViewer:
     def answer(self, path: str, query: dict, headless: bool = False) -> tuple[str, bytes] | None:
         """(content type, body) of a page address, None when there is no such page. ValueError: a wrong request."""
         if path == "/render":
-            return "image/png", self.render(**{k: query[k] for k in ("file", "view", "w", "h") if k in query})
+            return "image/png", self.render(**{k: query[k] for k in ("file", "view", "w", "h", "envRot") if k in query})
         if path == "/refresh":
             return "application/json", json.dumps(
                 self.refresh(**{k: query[k] for k in ("sku", "saved") if k in query})).encode()
@@ -800,15 +817,20 @@ After a change in Blender, `bpy.ops.mz.export_glb()` writes new HP and LP GLBs t
     return p
 
 
-def claude_launcher(sku: str, claude: str, mcp_config: Path, notes: Path) -> Path:
+def claude_launcher(sku: str, claude: str, mcp_config: Path, notes: Path, model: str = "", effort: str = "") -> Path:
     """A per-job .cmd that runs Claude with the job's MCP config.
 
     When the default Terminal profile runs as administrator, Windows Terminal restarts itself and passes the whole
     command on as one quoted program name, so a command with arguments fails (0x80070002). A .cmd needs none.
     """
     esc = lambda t: str(t).replace("%", "%%")
+    extra = ""
+    if model:
+        extra += f' --model "{esc(model)}"'
+    if effort:
+        extra += f' --effort "{esc(effort)}"'
     p = sessions_dir() / f"{sku}.claude.cmd"
-    p.write_text(f'@chcp 65001 >nul\n@title {esc(claude_title(sku))}\n@"{esc(claude)}" --mcp-config "{esc(mcp_config)}" --strict-mcp-config '
+    p.write_text(f'@chcp 65001 >nul\n@set ANTHROPIC_API_KEY=\n@title {esc(claude_title(sku))}\n@"{esc(claude)}"{extra} --mcp-config "{esc(mcp_config)}" --strict-mcp-config '
                  f'--append-system-prompt-file "{esc(notes)}"\n',
                  encoding="utf-8", newline="\r\n")
     return p
