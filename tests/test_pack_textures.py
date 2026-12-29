@@ -11,6 +11,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import metaztechkit
+from metaztechkit import validator
 from metaztechkit.alignment import snap_objects_to_mount
 from metaztechkit.validator import (CORE_MAPS, _build_temp_glb_sizes_mb, export_fbx_and_pack_zip, export_glbs, fbx_problems,
                                     run_validator_v2)
@@ -286,6 +287,34 @@ def size_probe_keeps_material(job, _):
     assert len(nt.nodes) == count and bsdf.inputs["Base Color"].links[0].from_node == noise
 
 
+def size_probe_measures_what_the_cms_makes(job, _):
+    """The CMS keeps the full mesh and makes 2K PNGs. The probe once compressed both and showed a sixth of the real LP."""
+    obj = scene("Wood")
+    for i in range(7):
+        bpy.ops.object.modifier_add(type="SUBSURF")
+        bpy.ops.object.modifier_apply(modifier=obj.modifiers[0].name)
+        if len(obj.data.polygons) > 20000:
+            break
+    for k in CORE_MAPS:
+        make_img(job / SKU / "Textures" / f"{SKU}_Wood_{k}.png")
+    hp, lp, note = _build_temp_glb_sizes_mb([obj], job / SKU / "Textures", SKU)
+    assert note == "OK" and not list(job.glob("*.glb")), "the probe leaves no files behind"
+    want = [round(mb, 2) for mb in export_glbs([obj], job, SKU, threading.Lock())]
+    assert [hp, lp] == want and lp > 0.5, (hp, lp, want)
+    rep = run_validator_v2(bpy.context, [obj], job, SKU)
+    assert rep["metrics"]["lp_glb_probe_mb"] == lp and rep["metrics"]["glb_sizes_like_cms"] is True
+
+
+def an_lp_over_the_limit_fails(job, _):
+    obj, limit = scene("Wood"), validator.MAX_LP_GLB_MB
+    validator.MAX_LP_GLB_MB = -1  # the cube rounds to 0.00 MB
+    try:
+        rep = run_validator_v2(bpy.context, [obj], job, SKU)
+    finally:
+        validator.MAX_LP_GLB_MB = limit
+    assert next(c for c in rep["checks"] if c["check_id"] == "lp_glb_size")["status"] == rep["overall"] == "FAIL"
+
+
 def packs_from_edit_mode(job, other):
     metaztechkit.register()
     textured(job, other)
@@ -372,6 +401,7 @@ def hard_rules_fail_loudly(job, other):
 
 for f in (delivers_one_textured_mesh, hard_rules_fail_loudly, from_material, from_job_folder, fix_names_in_place, shared_image, newer_wins, missing_map, operator_reports,
           never_leaves_parts_out, zip_check, packed_edit_reaches_zip, lying_down_fails, size_probe_keeps_material,
+          size_probe_measures_what_the_cms_makes, an_lp_over_the_limit_fails,
           packs_from_edit_mode):
     run(f.__name__, f)
 print("ALL PACK TESTS PASSED")

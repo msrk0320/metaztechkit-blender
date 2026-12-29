@@ -185,25 +185,6 @@ def _export_glb(path: Path, **options) -> None:
     )
 
 
-def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str) -> tuple[float | None, float | None, str]:
-    """Export temporary local HP GLB (raw PNGs <= 50 MB) and LP GLB (WebP + Draco <= 15 MB)."""
-    if not objs:
-        return None, None, "No target meshes"
-
-    try:
-        with _textures_connected(objs, textures_dir, sku), _only_selected(objs), tempfile.TemporaryDirectory() as td:
-            hp_path = Path(td) / f"{sku}_hp.glb"
-            lp_path = Path(td) / f"{sku}_lp.glb"
-            _export_glb(hp_path, export_image_format="AUTO")
-            _export_glb(lp_path, export_image_format="WEBP", export_image_quality=80,
-                        export_draco_mesh_compression_enable=True)
-            hp_mb = round(hp_path.stat().st_size / (1024 * 1024), 2) if hp_path.exists() else None
-            lp_mb = round(lp_path.stat().st_size / (1024 * 1024), 2) if lp_path.exists() else None
-            return hp_mb, lp_mb, "OK"
-    except Exception as exc:
-        return None, None, str(exc)
-
-
 def _shrink_image(data: bytes, max_px: int) -> bytes:
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "image"
@@ -231,6 +212,27 @@ def _cms_glb(src: Path, dest: Path, max_px: int) -> None:
     dest.write_bytes(glb_bytes(doc, parts))
 
 
+def _write_cms_pair(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str, hp: Path, lp: Path) -> tuple[float, float]:
+    """Write the CMS's own pair: the full mesh, uncompressed, with textures of 4K (HP) and 2K (LP). Returns both sizes in MB."""
+    with _only_selected(objs), _single_mesh(objs, sku) as one, _textures_connected([one], textures_dir, sku):
+        _export_glb(hp, export_image_format="AUTO")
+    _cms_glb(hp, lp, LP_TEXTURE_PX)
+    _cms_glb(hp, hp, HP_TEXTURE_PX)
+    return tuple(p.stat().st_size / (1024 * 1024) for p in (hp, lp))
+
+
+def _build_temp_glb_sizes_mb(objs: list[bpy.types.Object], textures_dir: Path | None, sku: str) -> tuple[float | None, float | None, str]:
+    """HP and LP size in MB as the CMS will make them, from temporary files."""
+    if not objs:
+        return None, None, "No target meshes"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            hp, lp = _write_cms_pair(objs, textures_dir, sku, Path(td) / f"{sku}_hp.glb", Path(td) / f"{sku}_lp.glb")
+            return round(hp, 2), round(lp, 2), "OK"
+    except Exception as exc:
+        return None, None, str(exc)
+
+
 def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> tuple[float, float]:
     """Write <SKU>_HP.glb (4K textures at most) and _LP.glb (same single mesh, 2K textures) in the job folder, like the
     CMS's own pair. Not in <SKU>/, which must hold only the FBX and Textures/.
@@ -242,11 +244,7 @@ def export_glbs(objs: list[bpy.types.Object], job_dir: Path, sku: str, lock) -> 
     job_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=job_dir) as td:
         hp, lp = Path(td) / f"{sku}_HP.glb", Path(td) / f"{sku}_LP.glb"
-        with _only_selected(objs), _single_mesh(objs, sku) as one, _textures_connected([one], deliv_dir / "Textures", sku):
-            _export_glb(hp, export_image_format="AUTO")
-        _cms_glb(hp, lp, LP_TEXTURE_PX)
-        _cms_glb(hp, hp, HP_TEXTURE_PX)
-        sizes = tuple(p.stat().st_size / (1024 * 1024) for p in (hp, lp))
+        sizes = _write_cms_pair(objs, deliv_dir / "Textures", sku, hp, lp)
         with lock:
             for p in (hp, lp):
                 p.replace(job_dir / p.name)
@@ -698,6 +696,7 @@ def run_validator_v2(
             "fbx_size_bytes": fbx_bytes,
             "lp_glb_probe_mb": lp_glb_mb,
             "hp_glb_probe_mb": hp_glb_mb,
+            "glb_sizes_like_cms": True,  # reports without this hold a compressed LP, about a sixth of the real one
             "texture_total_bytes": tex_total_bytes,
             "geometry": geo,
         },
